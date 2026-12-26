@@ -367,6 +367,9 @@ test("selectModelTier routes by difficulty and caps complex for Pro or below", (
 test("assessWindowMatch distinguishes match, mismatch, and unknown", () => {
   const taskA = { mode: "chat", conversationId: "c_a", conversationTitle: "A的任务，已固定" };
   assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "Gemini - A的任务" }, taskA), "match");
+  assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "Gemini — A的任务" }, taskA), "match");
+  assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "Gemini – B的任务" }, taskA), "mismatch");
+  assert.equal(mod.stripWindowTitlePrefix("Gemini — New chat"), "New chat");
   assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "Gemini - B的任务" }, taskA), "mismatch");
   assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "" }, taskA), "unknown");
   assert.equal(mod.assessWindowMatch({ ok: true, hasWindow: true, windowTitle: "Gemini - A的任务" }, { mode: "chat", conversationId: "c_a" }), "unknown");
@@ -602,7 +605,7 @@ test("MCP JSON-RPC stdio protocol & >64KB UTF-8 payload drain", () => {
   assert.equal(proc.status, 0);
   const msgs = proc.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(msgs.length, 7);
-  assert.equal(msgs.find((m) => m.id === 1).result.serverInfo.name, "agy-gemini-bridge");
+  assert.equal(msgs.find((m) => m.id === 1).result.serverInfo.name, "gemini-app-bridge");
   assert.deepEqual(msgs.find((m) => m.id === 2).result, {});
   const toolNames = msgs.find((m) => m.id === 3).result.tools.map((t) => t.name).sort();
   assert.deepEqual(toolNames, ["gemini_dispatch", "gemini_revise", "gemini_status", "gemini_wait"]);
@@ -887,4 +890,86 @@ test("GEMINI_BRIDGE_MAX_WAIT_SEC, budget estimation, and automatic lease renewal
     if (prevCap === undefined) delete process.env.GEMINI_BRIDGE_MAX_WAIT_SEC;
     else process.env.GEMINI_BRIDGE_MAX_WAIT_SEC = prevCap;
   }
+});
+
+
+test("parallel dispatch keeps independent IDs; follow-up only hits original conversation", async () => {
+  const logFile = path.join(tmpRoot, "parallel-calls.jsonl");
+  const ax = makeMockAx("mock-ax-parallel.mjs", `
+    import fs from "node:fs";
+    const args = process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+    const get = k => args[args.indexOf(k)+1];
+    if (args[0] === "dispatch") {
+      console.log(JSON.stringify({ ok:true, conversationId: "c_" + get("--task-id"), conversationTitle: get("--task-id"), leftBackgroundTask:true }));
+    } else if (args[0] === "revise") {
+      console.log(JSON.stringify({ ok:true, conversationId:get("--conversation-id"), conversationTitle:"A", beforeLastReply:"A old" }));
+    }
+  `);
+  process.env.GEMINI_BRIDGE_AX_BIN = ax;
+  try {
+    const a = JSON.parse((await mod.handleDispatch({ taskId:"parallel_A", mode:"chat", task:"A", queueSec:0 })).content[0].text);
+    const b = JSON.parse((await mod.handleDispatch({ taskId:"parallel_B", mode:"chat", task:"B", queueSec:0 })).content[0].text);
+    assert.equal(a.leftBackgroundTask, true);
+    assert.notEqual(a.conversationId,b.conversationId);
+    const incomplete = await mod.handleRevise({ taskId:"parallel_A", feedback:"too early", queueSec:0 });
+    assert.equal(JSON.parse(incomplete.content[0].text).code,"previous_round_pending");
+    const ra = mod.loadTask("parallel_A");
+    ra.status = "done"; ra.history[0].status = "done"; ra.history[0].reply = "A old";
+    mod.saveTask(ra);
+    const mismatch = await mod.handleRevise({ taskId:"parallel_A", conversationId:b.conversationId, feedback:"wrong", queueSec:0 });
+    assert.equal(JSON.parse(mismatch.content[0].text).code,"conversation_conflict");
+    const ok = JSON.parse((await mod.handleRevise({ taskId:"parallel_A", feedback:"continue A", maxRounds:12, queueSec:0 })).content[0].text);
+    assert.equal(ok.conversationId,a.conversationId);
+    assert.equal(ok.round,2);
+    assert.equal(ok.maxRounds,12);
+    assert.equal(mod.loadTask("parallel_B").round,1);
+    const previous = JSON.parse((await mod.handleWait({taskId:"parallel_A",round:1,waitSec:0})).content[0].text);
+    assert.equal(previous.reply,"A old");
+    const calls = fs.readFileSync(logFile,"utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(calls.filter(c => c[0] === "dispatch").length,2);
+    assert.equal(calls.filter(c => c[0] === "revise").length,1);
+    assert.equal(calls.find(c => c[0] === "revise")[2],"parallel_A");
+    assert.equal(calls.find(c => c[0] === "revise")[4],a.conversationId);
+  } finally { process.env.GEMINI_BRIDGE_AX_BIN = missingAx; }
+});
+
+test("busy follow-up retries without creating a conversation or advancing round", async () => {
+  const marker = path.join(tmpRoot,"busy-revise-marker");
+  const ax = makeMockAx("mock-ax-retry.mjs", `
+    import fs from "node:fs";
+    const file = ${JSON.stringify(marker)};
+    if (!fs.existsSync(file)) { fs.writeFileSync(file,"1"); console.log(JSON.stringify({ok:false,code:"gemini_busy",message:"target busy"})); process.exit(3); }
+    console.log(JSON.stringify({ok:true,conversationId:"c_retry_existing",conversationTitle:"Retry"}));
+  `);
+  process.env.GEMINI_BRIDGE_AX_BIN = ax;
+  try {
+    mod.saveTask({taskId:"retry_A",mode:"chat",conversationId:"c_retry_existing",round:1,maxRounds:5,status:"done",history:[{round:1,status:"done"}]});
+    const no = JSON.parse((await mod.handleRevise({taskId:"retry_A",feedback:"continue",queueSec:0})).content[0].text);
+    assert.equal(no.retryable,true);
+    assert.equal(mod.loadTask("retry_A").round,1);
+    fs.unlinkSync(marker);
+    const ok = JSON.parse((await mod.handleRevise({taskId:"retry_A",feedback:"continue",queueSec:8})).content[0].text);
+    assert.equal(ok.round,2);
+    assert.equal(ok.conversationId,"c_retry_existing");
+    assert.equal(mod.loadTask("retry_A").history.length,2);
+  } finally { process.env.GEMINI_BRIDGE_AX_BIN = missingAx; }
+});
+
+test("adopt manual chat with explicit mode; prevent second owner", async () => {
+  const ax = makeMockAx("mock-ax-adopt-chat.mjs", `console.log(JSON.stringify({ok:true,conversationId:"c_manual_chat_new",conversationTitle:"Manual"}));`);
+  process.env.GEMINI_BRIDGE_AX_BIN = ax;
+  try {
+    const adopt = JSON.parse((await mod.handleRevise({taskId:"manual_chat_adopt",conversationId:"c_manual_chat_new",mode:"chat",feedback:"follow up",queueSec:0})).content[0].text);
+    assert.equal(adopt.adopted,true);
+    assert.equal(adopt.mode,"chat");
+    assert.equal(adopt.receiptPath,null);
+    const collision = JSON.parse((await mod.handleRevise({taskId:"manual_chat_dup",conversationId:"c_manual_chat_new",mode:"chat",feedback:"duplicate",queueSec:0})).content[0].text);
+    assert.equal(collision.code,"conversation_already_bound");
+    assert.equal(collision.taskId,"manual_chat_adopt");
+  } finally { process.env.GEMINI_BRIDGE_AX_BIN = missingAx; }
+});
+
+test("active ID overrides identical conversation title", () => {
+  assert.equal(mod.assessWindowMatch({ok:true,hasWindow:true,windowTitle:"Gemini - Same",currentConversationId:"c_other"},{mode:"chat",conversationId:"c_wanted",conversationTitle:"Same"}),"mismatch");
 });

@@ -12,8 +12,16 @@ SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
-# 若未显式覆盖 GEMINI_BRIDGE_AX_BIN，才检查并按需增量编译默认 helper
-if [[ -z "${GEMINI_BRIDGE_AX_BIN:-}" ]]; then
+# --doctor / --init / --help 模式不自动编译 helper（由诊断报告状态，或在 --init 经用户确认后再编译）
+SKIP_AUTOBUILD=0
+case "${1:-}" in
+  --doctor|doctor|--init|init|--help|-h)
+    SKIP_AUTOBUILD=1
+    ;;
+esac
+
+# 若未显式覆盖 GEMINI_BRIDGE_AX_BIN 且非诊断/引导模式，才检查并按需增量编译默认 helper
+if [[ "$SKIP_AUTOBUILD" -eq 0 && -z "${GEMINI_BRIDGE_AX_BIN:-}" ]]; then
   AX_BIN="$ROOT_DIR/.build/gemini-ax"
   AX_SRC="$ROOT_DIR/src/gemini-ax.swift"
   if [[ ! -x "$AX_BIN" || "$AX_SRC" -nt "$AX_BIN" ]]; then

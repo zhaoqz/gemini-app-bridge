@@ -1,192 +1,184 @@
-# agy-gemini-bridge
+# gemini-app-bridge
 
 简体中文 | [English](README.en.md)
 
-Antigravity（agy）、Pi、Codex、Claude Code 等本地 MCP 客户端与 macOS Gemini 桌面端之间的零依赖 stdio MCP 协作桥。
+> 基于 `cliffcat/agy-gemini-bridge`（MIT License）的公开派生版 `zhaoqz/gemini-app-bridge`，保留原作者版权声明与全部兼容入口，并新增首次安装引导（`--init`）、只读环境诊断（`--doctor`）、安全并行派单与同会话绑定续问。
 
-**不是反向代理、不调 API：本项目是 macOS「辅助功能（Apple Accessibility）」自动化——模拟鼠标键盘操作 Gemini 桌面端界面。**
+Codex、Claude Code、Antigravity（`agy`）、Pi 等本地 MCP 客户端 / 终端与 **macOS Gemini 桌面端（`com.google.GeminiMacOS`）** 之间的零依赖 stdio MCP 协作桥。
 
-核心闭环：**主 Agent 写需求 → 派发给 Gemini 桌面端（任务模式）改代码 → 返回结构化回执 → 主 Agent 审查 `git diff` → 有问题则发回同一对话继续修改（默认最多 5 轮）**。
-
-也支持普通对话（`chat`）、生图落盘（`image`）与 Gemini Notebook 提问（`notebook`）。
+**不是反向代理、不调 API、不索求密码或全盘访问**：本项目通过 macOS「辅助功能（Apple Accessibility）」操作已登录的 Gemini 桌面端，且默认不抢占前台焦点。
 
 ![Gemini 桌面端收到的协作任务与回执文件](assets/demo.png)
 
-## 核心特性
+## 执行渠道边界：Gemini App、Antigravity 与 Gemini CLI 互不替代
 
-- **零抢焦点**：通过 Swift 原生 `AXUIElement`（`src/gemini-ax.swift`）操作 Gemini 桌面端，全程 `stolen=false`；新建对话、模式与模型切换均采用 **AX 优先 + 后台快捷键（`⌘⇧O` / `⌘.` / `⌘⇧]` / `Esc`）兜底**，降低改版失效风险。
-- **任务模式与挂载边界**：
-  - `task` 模式自动切到任务模式（`chat-input-mode-assign`），在 Gemini 桌面端配置好的本地 MCP 连接器在任务模式下会自动挂载（无需额外挂载 MCP 所在文件夹）。
-  - 项目文件夹按任务多目录同步：支持 `workspace` + `workspaces` 数组（CLI 可重复 `--workspace` / `--folder`）；先打开文件夹 `AXMenu` 做全量预授权校验（缺任意一个即按 `Esc` 关闭并返回 `folder_not_authorized` 与 `missingFolders`，不动现有挂载），仅取消不在期望集合内的已选项并逐个补挂缺失项，兼容单芯片与多选折叠芯片（如 `<目录名> +2`）校验。固定 prompt 明确允许在已挂载仓库的 git worktree（含自选 `/tmp/...`）中修改并禁止直接修改原工作区。
-- **同一对话续接与接管**：派单时捕获侧边栏 `sidebar.conversation.c_*` ID，修订时自动切回同一对话（`AXPress` 失败时回退 `AXRow.AXSelected` 并双重校验标题与聊天输入框）；也支持直接传 `conversationId` + `workspace` 接管手动打开的已有对话。
-- **零弹窗生图**：调用原生自定义 action `复制图片`（避开会弹保存窗的 `下载图片`），完整备份/恢复剪贴板，保存高清 PNG 到 `~/Downloads/agy-gemini-images/`。
-- **按难度自动选模型**：`dispatch` 支持 `model: "auto" | "fast" | "deep" | "complex" | "keep"`（按菜单顺序映射 3 档，不写死代号）。因 AX 树中第 3 档锁定图标无 `AXEnabled=false` 标记，**默认（Pro 及以下）硬封顶第 2 档 `deep`，绝不点击第 3 档**；仅显式设置 `GEMINI_BRIDGE_PLAN=ultra` 或 `GEMINI_BRIDGE_ALLOW_COMPLEX_MODEL=1` 时放行。
-- **防卡死、续租与并发隔离**：派单/修订/读界面均通过短互斥锁保护（崩溃死 pid 自动回收），`wait` 轮询期间释放锁并按 `conversationId` / `notebook` 校验切回各自会话再抓结果，避免多 Agent 并发串扰；单次等待切片默认上限 `150s`，可通过 `GEMINI_BRIDGE_MAX_WAIT_SEC` 适配短超时宿主（如 Pi 设为 `30`）。任务总预算由主 Agent 按任务规模显式传 `budgetSec`（参考 `SKILL.md`；不传则按模式中性兜底：`chat`/`image` 180s、`notebook` 240s、`task` 600s），超预算但仍活跃时自动续租并透传 `lease` / `nextWaitSec` / `suggestedAction`；`task` 模式检测到目标对话已空闲且宽限 `3s` 仍无回执时自动抓取最后回复兜底。
-- **零外部依赖**：Node.js 原生 stdio JSON-RPC + Swift 原生 helper（`bin/build.sh` 自动编译）。
+- **Gemini App（macOS 桌面端）**：使用 `./bin/gemini-app-mcp`（兼容原 `./bin/agy-gemini-mcp` 入口），直接调度 `com.google.GeminiMacOS`，支持 `task` / `chat` / `image` / `notebook`。
+- **Antigravity**：使用独立的 `agy` CLI 或宿主 `dispatch_antigravity`，不能替代用户指定的 Gemini App。
+- **Gemini CLI**：独立的 CLI / API / OAuth 通道，不等同于 Gemini App。
+- 当用户明确指定 Gemini App 时，直接走本桥接；遇到授权或忙态阻塞时如实报告并等待，不自动切换到其他执行渠道。已有会话沿用原 `taskId` / `conversationId` 追问，不另开新任务。
 
-## MCP 工具
+## 五分钟上手（一步步安装与自检）
 
-| 工具名 | 参数 | 说明 |
-|---|---|---|
-| `gemini_status` | 无 | 检查 Gemini 进程、AX 权限、忙/闲状态、模式、已挂项目文件夹芯片、侧边栏 `notebooks` 列表、锁状态与近期任务。 |
-| `gemini_dispatch` | `task`, `mode?("task"\|"chat"\|"image"\|"notebook")`, `model?("auto"\|"fast"\|"deep"\|"complex"\|"keep")`, `workspace?`, `workspaces?`, `notebook?`, `taskId?`, `budgetSec?`, `waitSec?`, `maxRounds?(默认5)`, `receiptMaxChars?` | 四模式派发 + 按难度自动选模型（默认 `auto`，Pro 及以下封顶第 2 档）：`task`（支持多目录同步挂载 + worktree 隔离 prompt + 文件回执 + 自动总预算）；`chat`（普通对话+返回正文）；`image`（生图+无弹窗复制原图保存 PNG 到 `~/Downloads/agy-gemini-images/`）；`notebook`（切入指定笔记本基于来源提问+返回正文）。 |
-| `gemini_wait` | `taskId`, `round?`, `waitSec?`, `receiptMaxChars?` | 单次切片轮询（受 `GEMINI_BRIDGE_MAX_WAIT_SEC` 约束），未完成返回 `pending` 与 `lease` 自动续租状态；`task` 轮询回执文件（空闲 `3s` 无回执兜底抓 `lastReply`）；`chat`/`notebook` 抓回复正文；`image` 自动保存 PNG 并返回 `images` 路径与尺寸。 |
-| `gemini_revise` | `feedback`, `taskId?`, `conversationId?`, `workspace?`, `workspaces?`, `budgetSec?`, `maxRounds?`, `waitSec?`, `receiptMaxChars?` | 切回同一对话发送审查意见，写下一轮回执；支持传 `taskId` 续接，或传 `conversationId` + `workspace`/`workspaces` 接管手动打开的已有对话并建档；达到 `maxRounds` 拒绝。 |
+### 1. 前置要求
 
-## 安装与多 Agent 接入
-
-```bash
-git clone https://github.com/cliffcat/agy-gemini-bridge.git
-cd agy-gemini-bridge
-```
-
-### 前置依赖
-
-- macOS（需在「系统设置 → 隐私与安全性 → 辅助功能」授权拉起 MCP 的宿主应用）
+- **macOS**（Apple Silicon 或 Intel）
+- **Node.js 18+**（`node -v` 检查）
 - **Xcode Command Line Tools**（提供 `swiftc`：`xcode-select --install`）
-- **Node.js 18+**（使用内置 `node:test` 与原生 ESM）
-- 已安装并登录 macOS 版 **Gemini.app**
+- 已安装并登录官方 macOS 版 **Gemini.app**（`/Applications/Gemini.app`）
 
-### 1. 构建 helper 与自测
-
-```bash
-./bin/build.sh
-node --test test/server.test.mjs
-```
-
-> 启动器 `bin/agy-gemini-mcp` 会在 `.build/gemini-ax` 缺失或源码更新时（且未设置 `GEMINI_BRIDGE_AX_BIN`）自动调用 `bin/build.sh` 加锁原子重编，日志走 `stderr` 不污染 stdio。
-
-### 2. 注册到各 Agent（可选安装 Skill）
-
-统一命令路径（替换为你的实际克隆路径）：
+### 2. 获取仓库并运行交互式引导 `--init`
 
 ```bash
-CMD=/path/to/agy-gemini-bridge/bin/agy-gemini-mcp
+git clone https://github.com/zhaoqz/gemini-app-bridge.git
+cd gemini-app-bridge
+./bin/gemini-app-mcp --init
 ```
 
-| Agent | 配置文件 / 命令 |
+`--init` 的安全原则：
+- **只读预检优先**：先运行完整 `--doctor` 检查，不擅自修改系统或写入配置。
+- **确认门控**：仅在你明确输入 `y` 确认（或非交互模式下显式传 `--yes`）后，才会编译 `.build/gemini-ax` 或创建可选 Skill 软链。
+- **最小权限**：绝不要求 `sudo`、系统密码或「完全磁盘访问权限（Full Disk Access）」；仅引导为**拉起桥接的宿主应用**开启辅助功能权限，以及在 Gemini App 内仅授权目标项目文件夹。
+
+你也可以随时单独运行只读诊断：
+
+```bash
+./bin/gemini-app-mcp --doctor
+# 机器可读 JSON 输出（默认不输出任何私人对话标题、任务正文或密钥）
+./bin/gemini-app-mcp --doctor --json
+# 附带检查目标项目目录
+./bin/gemini-app-mcp --doctor --workspace /abs/path/to/your/project
+```
+
+### 3. macOS 权限授权（按系统版本区分）
+
+`--doctor` 会明确检查 `AXIsProcessTrusted()` 的真实状态（**绝不把 `status.ok === true` 误判为已授权**），并自动识别当前需要授权的宿主应用路径（如 Terminal / iTerm2 / Cursor / VS Code / Antigravity）：
+
+- **macOS 27.3 及以上**：
+  1. 打开「系统设置 → 隐私与安全性 → **System & App Protection Override**」，找到拉起本桥接的宿主程序。
+  2. 若支持选择被控制的应用，仅选择 Gemini.app；若系统仍显示旧版辅助功能入口，再检查 Accessibility。
+  3. **不要**开启完全磁盘访问权限，**不要**用 `sudo` 运行。
+  4. 重启该宿主应用，重跑 `./bin/gemini-app-mcp --doctor` 确认退出码为 `0`。
+- **macOS 27.0–27.2：查找 Device Control and Data Access；更早版本**：
+  1. 打开「系统设置 → 隐私与安全性 → 辅助功能（Accessibility）」，仅勾选拉起本桥接的宿主应用。
+  2. 重启该宿主应用，重跑 `./bin/gemini-app-mcp --doctor` 确认退出码为 `0`。
+
+### 4. `--doctor` 退出码约定（便于脚本与 CI 集成）
+
+| 退出码 | 含义 | 典型场景 |
+|---|---|---|
+| `0` | 通过（允许存在非阻塞警告） | 环境、权限、窗口、MCP 握手均正常 |
+| `1` | 环境或运行前提失败 | 非 macOS、Node < 18、缺 `swiftc`/`.build/gemini-ax`、Gemini.app 未安装/未启动、MCP 握手失败 |
+| `2` | 命令行参数错误 | 非法子命令或参数 |
+| `3` | 系统辅助功能未授权 | `AXIsProcessTrusted()` 返回 `false`（即使 helper 返回 `ok: true`） |
+| `4` | Gemini 窗口/登录态/UI 或项目目录异常 | 无主窗口、处于登录引导页未见输入框、关键 UI 锚点缺失、`--workspace` 路径无效 |
+| `5` | 严格模式警告（仅 `--strict`） | 无错误但存在警告（如 helper 过期、UI 版本偏移、当前未挂载文件夹芯片） |
+
+## 第一次真实最小测试
+
+### 测试 1：最小 `chat` 闭环（无需授权项目文件夹）
+
+```bash
+./bin/gemini-app-mcp --dispatch --mode chat --task "只回复：BRIDGE_OK" --wait 60
+```
+
+成功后会返回包含 `taskId`、`conversationId` 与 `reply` 的 JSON。如果状态为 `pending`，按返回的 taskId 使用 `--wait` 续等。
+
+### 测试 2：同会话追问（`--revise` 绑定原对话）
+
+用上一步返回的 `taskId` 在**同一个对话**里继续追问（不会新建对话）：
+
+```bash
+./bin/gemini-app-mcp --revise --task-id "YOUR_TASK_ID" --feedback "再只回复：FOLLOWUP_OK" --wait 60
+```
+
+### 测试 3：新任务模式（`task` 模式 + 独立项目目录）
+
+1. 先在 Gemini.app 切到「任务」模式 → 点击「文件夹」→「添加新文件夹…」，**仅授权你需要协作的单个项目目录**（只需手动授权一次）。
+2. 运行任务派发（默认提示词鼓励在隔离 `git worktree` 中修改，并在 `<workspace>/receipts/` 写入回执）：
+
+```bash
+./bin/gemini-app-mcp --dispatch --mode task --workspace /abs/path/to/your/project --task "在 receipts/ 写入一行测试说明并汇报" --wait 120
+```
+
+3. 如超时返回 `pending`，用 `--wait` 继续等待；收到回执后如有修改意见，用 `--revise --task-id <taskId> --feedback "..."` 在同一对话迭代。
+
+## 注册到各 MCP 客户端（可选安装 Skill）
+
+```bash
+CMD=/abs/path/to/gemini-app-bridge/bin/gemini-app-mcp
+```
+
+| 客户端 | 配置命令 / 路径 |
 |---|---|
-| **Antigravity (`agy`)** | 编辑 `~/.gemini/config/mcp_config.json`（见下 JSON） |
-| **Pi** | `pi mcp add gemini-bridge -- "$CMD"` |
-| **Codex** | `codex mcp add gemini-bridge -- "$CMD"` |
-| **Claude Code** | `claude mcp add gemini-bridge "$CMD"` |
-
-`agy` / 通用 stdio MCP 客户端 JSON 片段：
+| **Codex** | `codex mcp add gemini-app-bridge -- "$CMD"` |
+| **Claude Code** | `claude mcp add gemini-app-bridge "$CMD"` |
+| **Pi** | `pi mcp add gemini-app-bridge -- "$CMD"` |
+| **Antigravity (`agy`) / 通用 JSON** | 在 `~/.gemini/config/mcp_config.json` 添加下方片段 |
 
 ```json
 {
   "mcpServers": {
-    "agy-gemini-bridge": {
-      "command": "/path/to/agy-gemini-bridge/bin/agy-gemini-mcp",
+    "gemini-app-bridge": {
+      "command": "/abs/path/to/gemini-app-bridge/bin/gemini-app-mcp",
       "args": []
     }
   }
 }
 ```
 
-可选：安装配套 Skill（让 Agent 遇到「派给 Gemini 改代码并审查」时自动走标准闭环）：
+> 方向提示：本仓库用于 **Agent → Gemini App**，请配置在你的本地 Agent / IDE 客户端，**不要**填进 Gemini 桌面端自带的「本地 MCP 连接器」弹窗。
+
+可选安装配套 Skill（也可在 `--init` 交互确认时自动链接）：
 
 ```bash
-mkdir -p ~/.agents/skills && ln -s /path/to/agy-gemini-bridge/skills/gemini-bridge ~/.agents/skills/gemini-bridge
+mkdir -p ~/.agents/skills && ln -s /abs/path/to/gemini-app-bridge/skills/gemini-bridge ~/.agents/skills/gemini-bridge
 ```
 
-### 3. 方向说明：不要填进 Gemini 桌面端弹窗
+## 核心能力与兼容性
 
-| 工具 | 方向 | 装在哪里 |
+- **全入口兼容**：保留 `./bin/agy-gemini-mcp` 与新主入口 `./bin/gemini-app-mcp`（软链等价），以及 `--status` / `--dispatch` / `--wait` / `--revise` 全部原 CLI 与 MCP 工具接口。
+- **零抢焦点 & AX 优先 + 快捷键兜底**：Swift 原生 `AXUIElement`（`src/gemini-ax.swift`）全程不抢前台焦点；兼容不同版本/语言的窗口标题分隔符（`-` / `–` / `—`）。
+- **安全并行派单与同会话迭代**：可识别的后台任务处于「进行中」时允许新建独立对话并行派单（设 `GEMINI_BRIDGE_SERIAL_ONLY=1` 可恢复严格串行）；`gemini_revise` 严格绑定原 `taskId` / `conversationId`，支持接管手工对话并可显式提高 `maxRounds`（最高 50）。
+- **四模式支持**：`task`（多目录同步挂载 + 预授权校验 + 文件回执 + 自动续租）、`chat`、`image`（无弹窗保存原图 PNG）、`notebook`（基于指定笔记本提问）。
+- **按难度选模型与安全封顶**：默认 Pro 及以下封顶第 2 档 `deep`，仅显式设置 `GEMINI_BRIDGE_PLAN=ultra` 或 `GEMINI_BRIDGE_ALLOW_COMPLEX_MODEL=1` 放行第 3 档。
+
+## MCP 工具一览
+
+| 工具名 | 关键参数 | 说明 |
 |---|---|---|
-| `agy-gemini-bridge`（本仓库） | **Agent → Gemini**（派单/生图/Notebook） | `agy` / `pi` / `codex` / `claude` 的 MCP 配置 |
-| 本地 MCP Hub（如 [gemini-local-master-hub](https://github.com/441777523/gemini-local-master-hub)） | **Gemini → 本机**：给 Gemini 桌面端装上手和脚 —— 能调本机工具读写文件、跑终端、用 `dispatch_agent` 派 CLI Agent，让 Gemini 直接在本地做开发任务 | Gemini 桌面端「本地 MCP」连接器弹窗 |
+| `gemini_status` | 无 | 查看进程、AX 权限、`ready` 就绪态、模式、已挂文件夹、侧边栏对话/笔记本与锁状态 |
+| `gemini_dispatch` | `task`, `mode?`, `model?`, `workspace?`, `workspaces?`, `notebook?`, `taskId?`, `budgetSec?`, `waitSec?`, `maxRounds?` | 派发新任务（`task` / `chat` / `image` / `notebook`） |
+| `gemini_wait` | `taskId`, `round?`, `waitSec?`, `receiptMaxChars?` | 切片等待结果，自动续租并隔离多任务并发窗口 |
+| `gemini_revise` | `feedback`, `taskId?`, `conversationId?`, `mode?`, `workspace?`, `workspaces?`, `queueSec?`, `maxRounds?`, `waitSec?` | 在原对话续发审查意见或接管已有对话（`notebook` 模式请继续使用 `gemini_dispatch`） |
 
-- 想让 Gemini 亲手做开发任务（改文件、跑命令、派子 Agent）就装它：在 Gemini 桌面端配置本地 MCP Hub 后，Gemini 用 `dispatch_agent` 派单、配合 `wait_task` 拿结果。
-- 防递归套娃：给子 Agent 派任务时注明在本地完成，不要反向再调 `gemini-bridge`（即使误调也会被 `state/.bridge.lock` 拦截并返回 `bridge_busy`）。
+## 常用环境变量
 
-### 4. CLI 直接调用
-
-```bash
-./bin/agy-gemini-mcp --status
-./bin/agy-gemini-mcp --dispatch --workspace /abs/path/to/repo --task "实现 X" --wait 120
-./bin/agy-gemini-mcp --dispatch --mode chat --task "用一句话解释 X" --wait 60
-./bin/agy-gemini-mcp --dispatch --mode image --task "生成一张极简蓝色圆形图标" --wait 120
-./bin/agy-gemini-mcp --dispatch --mode notebook --notebook "你的笔记本名称" --task "总结核心主题" --wait 90
-./bin/agy-gemini-mcp --wait --task-id <taskId> --wait 120
-./bin/agy-gemini-mcp --revise --task-id <taskId> --feedback "审查意见..." --wait 120
-# 接管手动打开的 Gemini 对话（conversationId 可从 --status 的 topConversations 获取）
-./bin/agy-gemini-mcp --revise --conversation-id c_0123456789abcdef --workspace /abs/path/to/repo --feedback "继续修改..." --wait 120
-```
-
-## 环境变量与日志
-
-| 环境变量 | 默认值 | 用途 |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `GEMINI_BRIDGE_MAX_WAIT_SEC` | `150` | 单次 `waitSec` 切片上限（范围 `5..600`）；短超时宿主（如 Pi ~50s）建议设为 `30` |
-| `GEMINI_BRIDGE_CONNECTOR` | 空（提示词使用泛化描述） | 可选：指定 Gemini 端已挂载的本地 MCP 连接器名称（写入回执提示词） |
-| `GEMINI_BRIDGE_PLAN` | 空（视为 Pro 及以下） | 设为 `ultra` 时允许选择模型菜单第 3 档（默认禁选，自动降级为第 2 档） |
-| `GEMINI_BRIDGE_ALLOW_COMPLEX_MODEL` | `0` | 设为 `1`/`true` 同样允许选择第 3 档模型 |
+| `GEMINI_BRIDGE_MAX_WAIT_SEC` | `150` | 单次 `waitSec` 切片上限（`5..600`），短超时宿主如 Pi 可设为 `30` |
+| `GEMINI_BRIDGE_SERIAL_ONLY` | 空 | 设为 `1` 时禁用后台任务并行新开对话，恢复全串行保护 |
+| `GEMINI_BRIDGE_PLAN` | 空 | 设为 `ultra` 允许选择模型菜单第 3 档 |
 | `GEMINI_BRIDGE_IMAGES_DIR` | `~/Downloads/agy-gemini-images` | `image` 模式 PNG 保存目录 |
-| `GEMINI_BRIDGE_RECEIPTS_DIR` | `<repo>/receipts` | `task` 模式回执 `.done.md` 目录 |
-| `GEMINI_BRIDGE_STATE_DIR` | `<repo>/state` | 任务状态 JSON、prompt、互斥锁 `.bridge.lock` 与日志 `bridge.log` |
-| `GEMINI_BRIDGE_AX_BIN` | `<repo>/.build/gemini-ax` | Swift AX helper 路径 |
+| `GEMINI_BRIDGE_RECEIPTS_DIR` | `<repo>/receipts` | `task` 模式回执目录（已加入 `.gitignore`） |
+| `GEMINI_BRIDGE_STATE_DIR` | `<repo>/state` | 任务状态、锁与日志 `bridge.log` 目录（已加入 `.gitignore`） |
+| `GEMINI_BRIDGE_AX_BIN` | `<repo>/.build/gemini-ax` | 自定义 Swift AX helper 路径 |
 
-排查问题优先看：`<stateDir>/bridge.log`（每条日志统一 `[gemini-bridge][t=<taskId>][r=<round>]`，时间东八区 `+08:00`）。
+## 常见问题排查
 
-## 边界与注意事项
+1. **`--status` 返回 `ok: true`，但发消息报错 `ax_not_trusted`**：`status.ok` 仅代表 helper 正常返回 JSON，不代表已授权。请运行 `./bin/gemini-app-mcp --doctor`，按提示为检测到的宿主应用授权（macOS 27.3+ 优先检查 `System & App Protection Override`），重启宿主后重跑 `--doctor`。
+2. **`no_window`（Gemini 已运行但无主窗口）**：执行 `open -a Gemini` 或在 Gemini.app 按 `⌘N` 打开主窗口（不需保持在前台，但不要关闭全部窗口），然后重跑 `--doctor`。
+3. **窗口已打开但提示 `login_or_composer_not_observable`**：切到 Gemini.app 确认已完成 Google 账号登录且关闭了首次引导/弹窗，确保主输入框可见后重跑 `--doctor`。
+4. **`folder_not_authorized`**：在 Gemini.app 任务模式下手动点击「文件夹 → 添加新文件夹…」授权目标项目目录一次（切勿授权整个主目录或全盘访问），再重试。
+5. **UI 版本或语言兼容性警告（`ui_compat_warning` / `ui_anchors_missing`）**：Gemini.app 升级可能调整 AX 标签；先运行最小 `chat` 测试验证，若失败可查看 `<stateDir>/bridge.log` 并在 `src/gemini-ax.swift` 更新对应选择器。
 
-- **多 Agent 并发与隔离校验**：Gemini 只有一个窗口，可同时挂给多家 Agent。`dispatch` / `revise` 仅在操作窗口瞬间持锁（若当前激活窗口正在生成，后发请求仍会被 `gemini_busy` 拦下以防打断）；`wait` 阶段释放锁，允许先发后等，并在读取回复/保存图片前持短锁校验/切回各自 `conversationId` 或 `notebook`，防止抓错结果或误判 `no_receipt`。
-- **TCC 权限按宿主算**：哪个客户端拉起 `gemini-ax`，系统会检查对应宿主（终端/IDE）的「辅助功能」授权。
-- **超时适配与续租**：单次 `waitSec` 受 `GEMINI_BRIDGE_MAX_WAIT_SEC` 约束（默认 `150s`，短超时宿主如 Pi 可在 MCP 配置 `env` 中设为 `30`）；总预算 `budgetSec` 建议由主 Agent 按任务规模显式传入（默认中性兜底 `chat`/`image` 180s、`notebook` 240s、`task` 600s），仍活跃时自动续租（最多 `6` 次），达上限则返回 `suggestedAction: "inspect_window_or_abort"`。
-- **轮询非推送**：MCP 为请求-响应模式，Gemini 不会主动唤醒主 Agent。
-- **手动授权边界**：新项目目录首次须手动通过 Gemini 任务模式「文件夹 → 添加新文件夹…」授权一次；任何运行期确认/授权弹窗脚本绝不自动点击。
-- **项目文件夹校验**：`task` 模式支持多目录挂载（`workspace` + `workspaces` 或重复 `--folder`），先打开 `AXMenu` 做全量授权校验（缺任意目录直接按 `Esc` 退出不动现有芯片），再只移除多余已选项、逐个补挂并核验（支持单芯片与 `<目录名> +N` 折叠芯片；若菜单不支持取消勾选则自动回退清空重挂）。
-- **侧边栏可见范围**：`gemini_status` 返回前 30 条对话、前 40 个笔记本；`gemini_revise` 检索前 80 条对话（不支持 `notebook` 模式），`notebook` 检索前 40 个笔记本；被删除或沉底太深会返回 `*_not_found`。
-- **并发与等待边界**：`task` 模式优先轮询独立回执文件，即使窗口被切走也能正常收件；UI 模式（`chat`/`image`/`notebook`）若目标对话窗口被其他任务占用且对方正在生成，会安全跳过等待对方空闲后再切回核对。
+## 开发自测
 
-## 常见错误码
+```bash
+./bin/build.sh
+node --test test/server.test.mjs test/onboarding.test.mjs
+```
 
-| 错误码 | 含义 | 处理 |
-|---|---|---|
-| `ax_not_trusted` | 未授辅助功能权限 | 系统设置 → 隐私与安全性 → 辅助功能 授权对应宿主 |
-| `ax_bin_missing` | 未找到 `.build/gemini-ax` | 执行 `./bin/build.sh` 或检查 `GEMINI_BRIDGE_AX_BIN` |
-| `gemini_not_running` / `no_window` | Gemini 未启动或无窗口 | 启动 Gemini.app 并打开主窗口 |
-| `gemini_busy` / `bridge_busy` | Gemini 正在生成或锁被活进程占用 | 等待完成后重试 |
-| `folder_not_authorized` | 项目文件夹不在 Gemini 预授权列表 | 在任务模式「文件夹 → 添加新文件夹…」手动授权一次 |
-| `remove_chip_failed` / `folder_chip_missing` | 移除旧芯片或确认目标芯片失败 | 检查 Gemini 输入区状态后重试 |
-| `new_chat_failed` / `task_mode_failed` / `chat_mode_failed` | 新对话或模式切换失败（AX 与快捷键均未校验通过） | 检查 Gemini 前台窗口状态或更新版本适配 |
-| `conversation_not_found` / `conversation_select_failed` | 侧边栏找不到原对话或切换后未校验通过 | 检查对话是否被删除、沉底、空标题或停留在非对话页 |
-| `invalid_args` / `invalid_workspace` / `invalid_task_id` / `invalid_conversation_id` | 参数缺失或格式/路径非法 | 按 schema 校验绝对路径与 `[a-zA-Z0-9_-]` 格式 |
-| `task_exists` / `task_not_found` / `missing_conversation_id` | taskId 冲突、不存在或缺少对话 ID | 更换 taskId、确认历史任务或改用接管参数 |
-| `unsupported_mode` | `notebook` 模式调用了 `gemini_revise` | 改用 `gemini_dispatch(mode='notebook', notebook=...)` |
-| `notebook_not_found` / `notebook_open_failed` | 侧边栏找不到指定笔记本或打开校验失败 | 查 `gemini_status.gemini.notebooks` 确认 ID/标题 |
-| `input_not_found` / `input_write_failed` / `send_failed` | 未找到聊天输入框、写入校验失败或无发送按钮 | 检查当前页面与 Gemini 版本适配 |
-| `max_rounds_reached` | 已达最大修订轮次（默认 5） | 人工介入或新建任务 |
-| `no_receipt` / `image_save_failed` / `receipt_read_error` | 无回执兜底、复制保存 PNG 失败或回执文件非法 | 查看 `lastReply` / `errors` 诊断字段 |
-| `cancelled` / `ax_timeout` / `ax_output_overflow` | 请求取消、helper 超时或输出超 16MB | 检查 Gemini 是否卡死或弹窗阻塞 |
+## 上游出处与许可
 
-## 目录结构
-
-- `src/gemini-ax.swift`：Swift 原生 `AXUIElement` helper（单 JSON 输出，诊断日志走 stderr）
-- `src/server.mjs`：Node.js 零依赖 stdio MCP 服务与 CLI 入口
-- `bin/build.sh`：编译 `.build/gemini-ax`
-- `bin/agy-gemini-mcp`：绝对路径启动器（补齐精简 PATH 与增量重编）
-- `test/server.test.mjs`：`node:test` 单测与 MCP JSON-RPC 协议测试
-- `docs/spike-结论.md`：前期可行性验证（spike）与后台快捷键实测记录
-- `skills/gemini-bridge/SKILL.md`：配套使用 Skill（固化 worktree → 派单 → `git diff` 审查 → 修订闭环）
-- `spike/`：前期验证脚本（保留作对照）
-
-## 实测记录（Gemini.app 1.159.4.1815，macOS）
-
-- 单测与协议测试：`node --test test/server.test.mjs` → **19/19 pass**
-- MCP 注册验收：stdio 连接返回 4 个工具（`gemini_status` / `gemini_dispatch` / `gemini_wait` / `gemini_revise`）
-- 后台快捷键：`CGEvent.postToPid` 实测 `Esc`、`⌘⇧O`、`⌘.`（任务 ↔ 对话双向切换）全部有效且零抢焦点
-- `task` 模式：`AXMenu` 精确选中目标预授权目录，捕获 `conversationId`，r1（24s）+ 切离后经 `AXRow.AXSelected` 切回 r2（19s）均收到回执，`stolen=false`
-- `revise` 接管模式：从非对话页（连接器设置页）识别无输入框并强制切回目标对话，20s 收到回执，`stolen=false`
-- `chat` 模式：6s 返回回复正文，`stolen=false`
-- `image` 模式：无弹窗调用 `复制图片` 保存 2048×2048 PNG，`stolen=false`
-- `notebook` 模式：切入多来源笔记本，18s 返回摘要正文，`stolen=false`
-
-## 后续规划
-
-- **Windows 支持**：保持上层 `src/server.mjs` 与 4 个 MCP 工具协议不变，新增 Windows UIA helper 后端（按 `process.platform` 分发）；与 macOS 对齐 `status` / `dispatch` / `wait` / `revise` 契约，并视 Windows 版 Gemini 桌面端能力自动适配 `task` 或回退 `chat` 模式。
-
-## License
-
-[MIT](LICENSE)
+- 本项目基于 [cliffcat/agy-gemini-bridge](https://github.com/cliffcat/agy-gemini-bridge)（MIT License）派生与增强。
+- 完整版权声明与开源协议见 [LICENSE](LICENSE)。

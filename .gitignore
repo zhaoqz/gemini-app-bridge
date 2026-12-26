@@ -5,3 +5,10 @@ state/
 spike/out/
 .DS_Store
 .learnings/
+.env
+.env.*
+*.pem
+*.key
+*.secret
+screenshots/
+tmp/

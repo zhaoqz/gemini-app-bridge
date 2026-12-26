@@ -138,8 +138,9 @@ func stripPinnedSuffix(_ desc: String) -> String {
 }
 
 func stripWindowTitlePrefix(_ title: String) -> String {
-    if title.hasPrefix("Gemini - ") {
-        return String(title.dropFirst("Gemini - ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    // Gemini versions/locales use hyphen, en dash, or em dash as the app-title separator.
+    for prefix in ["Gemini - ", "Gemini – ", "Gemini — "] where title.hasPrefix(prefix) {
+        return String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
     return title.trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -510,6 +511,42 @@ func listSidebarItems(win: AXUIElement, maxConvs: Int = 80, maxNotebooks: Int = 
     return (convs, notebooks)
 }
 
+// Never infer an ambiguous conversation from its title alone.
+func conversationRow(_ item: ConvItem) -> AXUIElement? {
+    var el = item.element
+    for _ in 0..<4 {
+        if axString(el, kAXRoleAttribute) == "AXRow" { return el }
+        guard let parent = axAttr(el, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+        el = parent as! AXUIElement
+    }
+    return nil
+}
+
+func currentConversation(win: AXUIElement, convs: [ConvItem]) -> ConvItem? {
+    let title = stripWindowTitlePrefix(axString(win, kAXTitleAttribute))
+    guard !title.isEmpty else { return nil }
+    let matches = convs.filter { stripPinnedSuffix($0.desc) == title }
+    let selected = matches.filter { item in
+        guard let row = conversationRow(item) else { return false }
+        return axBool(row, kAXSelectedAttribute)
+    }
+    if selected.count == 1 { return selected.first }
+    return matches.count == 1 ? matches.first : nil
+}
+
+func isConversationInProgress(_ item: ConvItem) -> Bool {
+    let desc = item.desc.lowercased()
+    return ["，进行中", "，進行中", ", in progress"].contains { desc.contains($0) }
+}
+
+// Only identifiable Gemini tasks with a status marker may run in the background.
+func canLeaveBusyTask(win: AXUIElement, nodes: [NodeRef], convs: [ConvItem]) -> Bool {
+    if ProcessInfo.processInfo.environment["GEMINI_BRIDGE_SERIAL_ONLY"] == "1" { return false }
+    guard detectMode(nodes: nodes, groupBtns: findInputGroupButtons(win: win, existingNodes: nodes)) == "task",
+          let active = currentConversation(win: win, convs: convs) else { return false }
+    return isConversationInProgress(active)
+}
+
 func findLastContentScrollGroup(win: AXUIElement) -> AXUIElement? {
     var contentScroll: AXUIElement? = nil
     var maxRowsCount = 0
@@ -597,7 +634,7 @@ func restorePasteboard(_ pb: NSPasteboard, backup: (snapshot: [[(NSPasteboard.Pa
 }
 
 func convSummary(_ c: ConvItem) -> [String: Any] {
-    return ["id": c.id, "desc": c.desc, "pinned": c.pinned]
+    return ["id": c.id, "desc": c.desc, "pinned": c.pinned, "inProgress": isConversationInProgress(c)]
 }
 
 // 抓取当前窗口主内容区最后一条 AI 回复正文（排除用户消息行与系统提示，保留多段与短回复）
@@ -703,7 +740,7 @@ func isBlankChatState(appEl: AXUIElement) -> Bool {
     let hasComposer = findComposerInput(nodes: nodes) != nil
     let hasScrubber = nodes.contains(where: { $0.ident == "chat.turnNavigationScrubber" })
     let blankTitle = title.isEmpty || title == "新对话" || title == "新對話" || title.lowercased() == "new chat"
-    return hasComposer && !hasScrubber && blankTitle
+    return hasComposer && !hasScrubber && blankTitle && !nodes.contains(where: isBusyButton)
 }
 
 func pollCondition(attempts: Int = 10, interval: TimeInterval = 0.2, _ check: () -> Bool) -> Bool {
@@ -1435,11 +1472,20 @@ func ensureFoldersAttached(pid: pid_t, appEl: AXUIElement, targetsRaw: [String],
     )
 }
 
-func writeAndSendPrompt(appEl: AXUIElement, taskId: String, promptText: String, focusBefore: String, stolen: inout Bool) -> (ok: Bool, code: String, message: String, extra: [String: Any]) {
+func writeAndSendPrompt(appEl: AXUIElement, taskId: String, promptText: String, focusBefore: String, stolen: inout Bool, expectedConversationId: String? = nil, expectBlank: Bool = false) -> (ok: Bool, code: String, message: String, extra: [String: Any]) {
     guard let win = getMainWindow(appEl: appEl) else {
         return (false, "no_window", "发送前未找到窗口", [:])
     }
+    func targetStillMatches(_ win: AXUIElement) -> Bool {
+        if let cid = expectedConversationId {
+            return currentConversation(win: win, convs: listSidebarItems(win: win, maxConvs: 80, maxNotebooks: 0).convs)?.id == cid
+        }
+        if expectBlank { return isBlankChatState(appEl: appEl) }
+        return true
+    }
     let nodes = collectNodes(root: win, scope: "writePrompt")
+    guard targetStillMatches(win) else { return (false, "target_changed", "发送前目标对话已变化，拒绝写入", [:]) }
+    if nodes.contains(where: isBusyButton) { return (false, "gemini_busy", "目标对话仍在生成，尚未写入", [:]) }
     guard let inputNode = findComposerInput(nodes: nodes) else {
         return (false, "input_not_found", "未找到可写聊天输入框", [:])
     }
@@ -1493,6 +1539,9 @@ func writeAndSendPrompt(appEl: AXUIElement, taskId: String, promptText: String, 
     guard let sendBtn = sendBtnHit else {
         logErr("send_button_not_found input_path=\(inputNode.path)")
         return (false, "send_failed", "写入后未检测到发送按钮 send_button（已放弃盲发 AXConfirm）", ["writeMethod": writeMethod])
+    }
+    guard let beforeSend = getMainWindow(appEl: appEl), targetStillMatches(beforeSend) else {
+        return (false, "target_changed", "点击发送前目标对话已变化，拒绝发送", ["writeMethod": writeMethod])
     }
     let sendErr = AXUIElementPerformAction(sendBtn.element, kAXPressAction as CFString)
     logErr("send_press path=\(sendBtn.path) id=\(sendBtn.ident) err=\(axErrorName(sendErr))")
@@ -1594,12 +1643,12 @@ func switchToConversation(
 
     let win0Nodes = collectNodes(root: win0, scope: "\(logPrefix)Composer")
     let hasComposerNow = findComposerInput(nodes: win0Nodes) != nil
-    if hasComposerNow && curTitle == targetCleanDesc {
+    if hasComposerNow && currentConversation(win: win0, convs: convs)?.id == convId {
         logErr("\(logPrefix)_conv=already_selected id=\(convId) title=\"\(curTitle)\"")
         return ConvSwitchResult(ok: true, method: "already_selected", convId: convId, rawDesc: targetConv.desc, cleanTitle: targetCleanDesc, code: "", message: "", extra: [:])
     }
 
-    if rejectIfForeignBusy, let busyBtn = win0Nodes.first(where: isBusyButton) {
+    if rejectIfForeignBusy, let busyBtn = win0Nodes.first(where: isBusyButton), !canLeaveBusyTask(win: win0, nodes: win0Nodes, convs: convs) {
         logErr("\(logPrefix)_abort_foreign_busy target=\(convId) cur_title=\"\(curTitle)\" busy_btn=\"\(busyBtn.desc)\"")
         return ConvSwitchResult(
             ok: false,
@@ -1625,7 +1674,7 @@ func switchToConversation(
             guard let wChk = getMainWindow(appEl: appEl) else { return false }
             let tChk = stripWindowTitlePrefix(axString(wChk, kAXTitleAttribute))
             let cChk = findComposerInput(nodes: collectNodes(root: wChk, scope: "\(logPrefix)Chk")) != nil
-            return cChk && tChk == targetCleanDesc
+            return cChk && tChk == targetCleanDesc && currentConversation(win: wChk, convs: listSidebarItems(win: wChk, maxConvs: 80, maxNotebooks: 0).convs)?.id == convId
         }
         if ok {
             selectMethod = "AXPress"
@@ -1645,7 +1694,7 @@ func switchToConversation(
                 guard let wChk = getMainWindow(appEl: appEl) else { return false }
                 let tChk = stripWindowTitlePrefix(axString(wChk, kAXTitleAttribute))
                 let cChk = findComposerInput(nodes: collectNodes(root: wChk, scope: "\(logPrefix)RowChk")) != nil
-                return cChk && tChk == targetCleanDesc
+                return cChk && tChk == targetCleanDesc && currentConversation(win: wChk, convs: listSidebarItems(win: wChk, maxConvs: 80, maxNotebooks: 0).convs)?.id == convId
             }
             if ok {
                 selectMethod = "AXRow.AXSelected"
@@ -1716,7 +1765,8 @@ func switchToNotebook(
         return NotebookSwitchResult(ok: true, method: "already_selected", id: targetNb.id, desc: targetNb.desc, code: "", message: "", extra: [:])
     }
 
-    if rejectIfForeignBusy, let busyBtn = win0Nodes.first(where: isBusyButton) {
+    if rejectIfForeignBusy, let busyBtn = win0Nodes.first(where: isBusyButton),
+       !canLeaveBusyTask(win: win0, nodes: win0Nodes, convs: listSidebarItems(win: win0, maxConvs: 80, maxNotebooks: 0).convs) {
         logErr("\(logPrefix)_abort_foreign_busy target=\(targetNb.id) cur_title=\"\(curCleanTitle)\" busy_btn=\"\(busyBtn.desc)\"")
         return NotebookSwitchResult(
             ok: false,
@@ -1905,6 +1955,8 @@ case "status":
         "frontmost": frontmostBundle(),
         "busy": busyHit != nil,
         "busyButton": busyHit?.desc ?? "",
+        "currentConversationId": currentConversation(win: win, convs: sidebar.convs)?.id as Any,
+        "backgroundSwitchSafe": busyHit != nil && canLeaveBusyTask(win: win, nodes: nodes, convs: sidebar.convs),
         "mode": detectMode(nodes: nodes, groupBtns: groupBtns),
         "model": currentModelName(from: modelBtnDesc),
         "modelButtonDesc": modelBtnDesc,
@@ -2087,7 +2139,9 @@ case "dispatch":
     var stolen = false
 
     let initNodes = collectNodes(root: win0, scope: "dispatchInit")
-    if let busyBtn = initNodes.first(where: isBusyButton) {
+    let sidebarBefore = listSidebarItems(win: win0, maxConvs: 80, maxNotebooks: 40)
+    let backgroundTask = initNodes.contains(where: isBusyButton) && canLeaveBusyTask(win: win0, nodes: initNodes, convs: sidebarBefore.convs)
+    if let busyBtn = initNodes.first(where: isBusyButton), !backgroundTask {
         emitJSON([
             "ok": false,
             "code": "gemini_busy",
@@ -2096,8 +2150,8 @@ case "dispatch":
         ], exitCode: 3)
     }
 
-    let sidebarBefore = listSidebarItems(win: win0, maxConvs: 30, maxNotebooks: 40)
-    let beforeIds = sidebarBefore.convs.filter { !$0.pinned }.map { $0.id }
+    if backgroundTask { logErr("dispatch_leaving_verified_background_task") }
+    let beforeIds = sidebarBefore.convs.map { $0.id }
     let beforeIdSet = Set(beforeIds)
 
     var newChatMethod = "skipped_notebook"
@@ -2213,7 +2267,7 @@ case "dispatch":
     let allowComplex = flags["allow-complex"] == "true"
     let modelRes = selectModel(tier: modelFlag, allowComplex: allowComplex, pid: pid, appEl: appEl, focusBefore: focusBefore, stolen: &stolen)
 
-    let sendRes = writeAndSendPrompt(appEl: appEl, taskId: taskId, promptText: promptText, focusBefore: focusBefore, stolen: &stolen)
+    let sendRes = writeAndSendPrompt(appEl: appEl, taskId: taskId, promptText: promptText, focusBefore: focusBefore, stolen: &stolen, expectBlank: mode != "notebook")
     if !sendRes.ok {
         var payload: [String: Any] = [
             "ok": false,
@@ -2230,10 +2284,10 @@ case "dispatch":
     var conversationId: String? = nil
     var conversationTitle: String = ""
     if mode != "notebook" {
-        for _ in 0..<3 {
+        for _ in 0..<8 {
             if let wNow = getMainWindow(appEl: appEl) {
-                let convs = listSidebarItems(win: wNow, maxConvs: 30, maxNotebooks: 0).convs
-                if let fresh = convs.first(where: { !$0.pinned && !beforeIdSet.contains($0.id) }) {
+                let convs = listSidebarItems(win: wNow, maxConvs: 80, maxNotebooks: 0).convs
+                if let fresh = currentConversation(win: wNow, convs: convs), !beforeIdSet.contains(fresh.id) {
                     conversationId = fresh.id
                     conversationTitle = fresh.desc
                     break
@@ -2254,6 +2308,7 @@ case "dispatch":
         "mode": mode,
         "taskId": taskId,
         "newChatMethod": newChatMethod,
+        "leftBackgroundTask": backgroundTask,
         "taskModeMethod": modeMethod,
         "folderMethod": folderMethod,
         "folder": targetAbs as Any,
@@ -2302,25 +2357,14 @@ case "revise":
     let focusBefore = frontmostBundle()
     var stolen = false
 
-    if let busyBtn = collectNodes(root: win0, scope: "reviseInit").first(where: isBusyButton) {
-        emitJSON([
-            "ok": false,
-            "code": "gemini_busy",
-            "message": "Gemini 正在生成回答，无法发送修改意见。",
-            "busyButton": busyBtn.desc,
-            "focusBefore": focusBefore,
-            "focusAfter": frontmostBundle(),
-            "stolen": stolen
-        ], exitCode: 3)
-    }
-
+    // Resolve the original target first, then test its own busy state.
     let sw = switchToConversation(
         convIdRaw: convId,
         appEl: appEl,
         win0: win0,
         focusBefore: focusBefore,
         stolen: &stolen,
-        rejectIfForeignBusy: false,
+        rejectIfForeignBusy: true,
         logPrefix: "revise"
     )
     if !sw.ok {
@@ -2351,6 +2395,14 @@ case "revise":
                 "stolen": stolen
             ], exitCode: 3)
         }
+        if let expected = flags["mode"], expected != "notebook" {
+            let nodes = collectNodes(root: wAfter, scope: "reviseMode")
+            let actual = detectMode(nodes: nodes, groupBtns: findInputGroupButtons(win: wAfter, existingNodes: nodes))
+            let wanted = expected == "task" ? "task" : "chat"
+            if actual != "unknown" && actual != wanted {
+                emitJSON(["ok": false, "code": "mode_mismatch", "message": "目标对话模式为 \(actual)，不是 \(wanted)，拒绝错误续接。", "conversationId": convId], exitCode: 9)
+            }
+        }
         beforeLastReply = extractLastReply(win: wAfter)
     }
 
@@ -2358,7 +2410,7 @@ case "revise":
     let allowComplex = flags["allow-complex"] == "true"
     let modelRes = selectModel(tier: modelFlag, allowComplex: allowComplex, pid: pid, appEl: appEl, focusBefore: focusBefore, stolen: &stolen)
 
-    let sendRes = writeAndSendPrompt(appEl: appEl, taskId: taskId, promptText: promptText, focusBefore: focusBefore, stolen: &stolen)
+    let sendRes = writeAndSendPrompt(appEl: appEl, taskId: taskId, promptText: promptText, focusBefore: focusBefore, stolen: &stolen, expectedConversationId: convId)
     if !sendRes.ok {
         var payload: [String: Any] = [
             "ok": false,

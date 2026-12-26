@@ -1,192 +1,162 @@
-# agy-gemini-bridge
+# gemini-app-bridge
 
-English | [简体中文](README.md)
+[简体中文](README.md) | English
 
-A zero-dependency stdio MCP bridge between local MCP clients (Antigravity `agy`, Pi, Codex, Claude Code, …) and the macOS Gemini desktop app.
+> Public derivative `zhaoqz/gemini-app-bridge` based on [cliffcat/agy-gemini-bridge](https://github.com/cliffcat/agy-gemini-bridge) (MIT License). Preserves the original MIT copyright notice and full CLI/MCP compatibility while adding first-time guided onboarding (`--init`), read-only diagnostics (`--doctor`), safe parallel dispatch, and conversation-bound follow-ups.
 
-**Not a reverse proxy and not an API client: this is macOS Accessibility (Apple Accessibility) automation — it simulates mouse/keyboard operations on the Gemini desktop app UI.**
+A zero-dependency stdio MCP bridge connecting local MCP clients / terminals (Codex, Claude Code, Antigravity `agy`, Pi, etc.) with the **macOS Gemini desktop app (`com.google.GeminiMacOS`)**.
 
-Core loop: **main Agent writes the task → dispatches it to Gemini Desktop (`task` mode) to edit code → receives a structured receipt → main Agent reviews `git diff` → sends feedback back into the same conversation for another round (5 rounds by default)**.
+**Not a reverse proxy, no API keys, no sudo/passwords, no Full Disk Access**: this bridge automates your signed-in macOS Gemini.app via Apple Accessibility (`AXUIElement`) without stealing foreground focus.
 
-Also supports plain chat (`chat`), image generation saved to disk (`image`), and Gemini Notebook questions (`notebook`).
+![Gemini desktop app receiving a collaborative task and writing a receipt](assets/demo.png)
 
-![Collab task and receipt file in the Gemini desktop app](assets/demo.png)
+## Channel Boundaries: Gemini App, Antigravity, and Gemini CLI Do Not Replace Each Other
 
-## Highlights
+- **Gemini App (macOS desktop)**: invoked via `./bin/gemini-app-mcp` (or the compatible `./bin/agy-gemini-mcp` entrypoint), directly driving `com.google.GeminiMacOS` across `task` / `chat` / `image` / `notebook`.
+- **Antigravity**: a separate `agy` CLI / `dispatch_antigravity` channel; do not substitute it when Gemini App is requested.
+- **Gemini CLI**: a separate CLI / API / OAuth channel; not equivalent to Gemini App.
+- When Gemini App is requested, route through this bridge directly. If blocked by permissions or busy state, report and wait rather than silently switching channels. Keep follow-ups on the original `taskId` / `conversationId`.
 
-- **Never steals focus**: drives the Gemini desktop app through native Swift `AXUIElement` (`src/gemini-ax.swift`) with `stolen=false` throughout; creating chats, switching modes and models all use **AX first + background hotkey fallback (`⌘⇧O` / `⌘.` / `⌘⇧]` / `Esc`)** to survive app updates.
-- **Task mode and mount boundaries**:
-  - `task` mode switches to task mode (`chat-input-mode-assign`); local MCP connectors configured in the Gemini desktop app mount automatically in task mode (no need to mount the folder holding the MCP).
-  - Multi-folder sync per task: supports `workspace` + `workspaces` (or repeated `--workspace` / `--folder` on CLI); opens the folder `AXMenu` first to verify all paths are authorized (if any is missing it sends `Esc` without touching existing mounts and returns `folder_not_authorized` + `missingFolders`), removes only extra checked items, mounts missing ones one by one, and verifies both single chips and collapsed multi-chips (e.g. `<folder> +2`). The fixed prompt explicitly allows editing in a git worktree (including a self-chosen `/tmp/...` path) while forbidding direct edits to the original working tree.
-- **Same-conversation revision and takeover**: dispatch captures the sidebar `sidebar.conversation.c_*` ID; revision switches back to that conversation (`AXPress`, falling back to `AXRow.AXSelected`, double-checking title and chat input). You can also pass `conversationId` + `workspace` to take over a manually opened conversation.
-- **Popup-free image saving**: invokes the native custom action `复制图片` (Copy image) to avoid the save dialog of `下载图片` (Download image), backs up and restores the clipboard, and saves a full-resolution PNG to `~/Downloads/agy-gemini-images/`.
-- **Automatic model tiering**: `dispatch` accepts `model: "auto" | "fast" | "deep" | "complex" | "keep"` (maps to 3 menu tiers in menu order, no hard-coded names). Because the 3rd tier's locked icon lacks `AXEnabled=false` in the AX tree, **tiers up to Pro are hard-capped at tier 2 (`deep`) — the 3rd tier is never clicked**; it opens only with `GEMINI_BRIDGE_PLAN=ultra` or `GEMINI_BRIDGE_ALLOW_COMPLEX_MODEL=1`.
-- **No deadlocks, automatic lease renewal, isolated concurrency**: dispatch/revision/UI reads are guarded by a short mutex (stale pids reclaimed after a crash); `wait` polling releases the lock and re-verifies by `conversationId` / `notebook` before reading results. Each call slice is capped by `GEMINI_BRIDGE_MAX_WAIT_SEC` (default `150s`; set `30` for shorter hosts like Pi). Overall task budget `budgetSec` should be passed explicitly by the caller based on task size (see `SKILL.md`; neutral defaults are `chat`/`image` 180s, `notebook` 240s, `task` 600s) and automatically renews while Gemini stays active, returning `lease` / `nextWaitSec` / `suggestedAction`. When a `task`-mode conversation is idle with no receipt after a `3s` grace period, it falls back to the last reply.
-- **Zero external dependencies**: plain Node.js stdio JSON-RPC plus a native Swift helper (built by `bin/build.sh`).
+## 5-Minute Setup (Step-by-Step)
 
-## MCP tools
+### 1. Prerequisites
 
-| Tool | Arguments | Description |
+- **macOS** (Apple Silicon or Intel)
+- **Node.js 18+** (`node -v`)
+- **Xcode Command Line Tools** (`xcode-select --install`, providing `swiftc`)
+- Official macOS **Gemini.app** installed (`/Applications/Gemini.app`) and signed in
+
+### 2. Clone and Run Guided Setup (`--init`)
+
+```bash
+git clone https://github.com/zhaoqz/gemini-app-bridge.git
+cd gemini-app-bridge
+./bin/gemini-app-mcp --init
+```
+
+Safety guarantees of `--init`:
+- **Read-only preflight first**: runs `--doctor` before proposing any action.
+- **Confirmation-gated**: never builds `.build/gemini-ax` or writes optional skill symlinks without explicit `y` confirmation (or explicit `--yes` in non-interactive mode).
+- **Least privilege**: never asks for `sudo`, system passwords, or Full Disk Access; only guides granting Accessibility to the **host app launching the bridge** and authorizing individual project folders inside Gemini.app.
+
+You can also run read-only diagnostics anytime:
+
+```bash
+./bin/gemini-app-mcp --doctor
+# Machine-readable JSON (never prints private conversation titles, tasks, or secrets by default)
+./bin/gemini-app-mcp --doctor --json
+# Check a specific target project directory as well
+./bin/gemini-app-mcp --doctor --workspace /abs/path/to/your/project
+```
+
+### 3. macOS Permissions (By OS Version)
+
+`--doctor` checks the actual `AXIsProcessTrusted()` status (**never treating helper `ok: true` as permission granted**) and identifies the host app path macOS TCC evaluates (e.g., Terminal, iTerm2, Cursor, VS Code, Antigravity):
+
+- **macOS 27.3 and newer**:
+  1. Open **System Settings → Privacy & Security → System & App Protection Override** and select the host app launching this bridge.
+  2. If macOS offers app-specific access, select only Gemini.app; check the legacy Accessibility pane if that is what your system displays.
+  3. Do **not** grant Full Disk Access and do **not** run with `sudo`.
+  4. Restart the host app and re-run `./bin/gemini-app-mcp --doctor` until exit code is `0`.
+- **macOS 27.0–27.2**: look for Device Control and Data Access. **Earlier macOS versions**:
+  1. Open **System Settings → Privacy & Security → Accessibility** and enable ONLY the host app launching this bridge.
+  2. Restart the host app and re-run `./bin/gemini-app-mcp --doctor` until exit code is `0`.
+
+### 4. `--doctor` Exit Codes (Machine-Readable)
+
+| Exit Code | Meaning | Typical Causes |
 |---|---|---|
-| `gemini_status` | none | Reports Gemini process, AX permission, busy/idle state, mode, mounted project folder chip, sidebar `notebooks`, lock state and recent tasks. |
-| `gemini_dispatch` | `task`, `mode?("task"\|"chat"\|"image"\|"notebook")`, `model?("auto"\|"fast"\|"deep"\|"complex"\|"keep")`, `workspace?`, `workspaces?`, `notebook?`, `taskId?`, `budgetSec?`, `waitSec?`, `maxRounds?(default 5)`, `receiptMaxChars?` | Dispatch in 4 modes + automatic model tiering (default `auto`, capped at tier 2 up to Pro): `task` (multi-folder sync + worktree-friendly prompt + file receipt + auto budget); `chat` (plain chat + reply text); `image` (popup-free PNG copy to `~/Downloads/agy-gemini-images/`); `notebook` (open notebook, ask over its sources + reply text). |
-| `gemini_wait` | `taskId`, `round?`, `waitSec?`, `receiptMaxChars?` | Sliced polling (capped by `GEMINI_BRIDGE_MAX_WAIT_SEC`); returns `pending` with `lease` renewal state while running; `task` polls receipt file (`3s` idle fallback to `lastReply`); `chat`/`notebook` fetch reply text; `image` saves PNG and returns `images`. |
-| `gemini_revise` | `feedback`, `taskId?`, `conversationId?`, `workspace?`, `workspaces?`, `budgetSec?`, `maxRounds?`, `waitSec?`, `receiptMaxChars?` | Switch back to the same conversation, send review feedback, write the next receipt; supports `taskId` continuation or `conversationId` + `workspace`/`workspaces` takeover. Refuses once `maxRounds` is reached. |
+| `0` | Ready / Pass (warnings allowed) | Environment, Accessibility, window, and MCP handshake all passed |
+| `1` | Environment / runtime error | Non-macOS, Node < 18, missing `swiftc`/`.build/gemini-ax`, Gemini.app missing/not running, MCP handshake failure |
+| `2` | Invalid CLI usage | Unknown command or malformed flags |
+| `3` | Accessibility not granted | `AXIsProcessTrusted()` is `false` (even if helper returned `ok: true`) |
+| `4` | Gemini window / login / UI / workspace error | No main window, sign-in/onboarding screen blocking composer, UI anchors missing, invalid `--workspace` |
+| `5` | Strict warnings (`--strict` only) | Zero errors, but warnings exist (outdated helper, UI version drift, no folder chip observed) |
 
-## Install and client setup
+## First Real Minimal Tests
 
-```bash
-git clone https://github.com/cliffcat/agy-gemini-bridge.git
-cd agy-gemini-bridge
-```
-
-### Prerequisites
-
-- macOS (grant Accessibility to the host app that launches the MCP server under System Settings → Privacy & Security → Accessibility)
-- **Xcode Command Line Tools** (for `swiftc`: `xcode-select --install`)
-- **Node.js 18+** (uses built-in `node:test` and native ESM)
-- **Gemini.app for macOS**, installed and signed in
-
-### 1. Build the helper and run the tests
+### Test 1: Minimal `chat` Round-Trip (No Folder Authorization Needed)
 
 ```bash
-./bin/build.sh
-node --test test/server.test.mjs
+./bin/gemini-app-mcp --dispatch --mode chat --task "Reply with only: BRIDGE_OK" --wait 60
 ```
 
-> Launcher `bin/agy-gemini-mcp` rebuilds atomically under a lock when `.build/gemini-ax` is missing or sources are newer (and `GEMINI_BRIDGE_AX_BIN` is unset); build logs go to `stderr` and never pollute stdio.
+Returns JSON with `taskId`, `conversationId`, and `reply: "BRIDGE_OK"`.
 
-### 2. Register with your Agent (optional Skill)
+### Test 2: Same-Session Follow-Up (`--revise`)
 
-Canonical command path (replace with your actual clone path):
+Continue in the **same conversation** using the `taskId` returned above:
 
 ```bash
-CMD=/path/to/agy-gemini-bridge/bin/agy-gemini-mcp
+./bin/gemini-app-mcp --revise --task-id "YOUR_TASK_ID" --feedback "Now reply with only: FOLLOWUP_OK" --wait 60
 ```
 
-| Agent | Config file / command |
+### Test 3: New `task` Mode Run (With Project Folder)
+
+1. In Gemini.app, switch to **Task** mode → **Folder** → **Add new folder…** and authorize **only** the single project directory you want to work on (one-time manual step).
+2. Dispatch a minimal task (default prompt instructs Gemini to work in an isolated `git worktree` and write a receipt under `<workspace>/receipts/`):
+
+```bash
+./bin/gemini-app-mcp --dispatch --mode task --workspace /abs/path/to/your/project --task "Write a one-line smoke note in receipts/ and report back" --wait 120
+```
+
+3. If `pending` is returned, poll with `--wait --task-id "YOUR_TASK_ID"`. To iterate on the same task, use `--revise --task-id "YOUR_TASK_ID" --feedback "..."`.
+
+## Connect to MCP Clients (Optional Skill)
+
+```bash
+CMD=/abs/path/to/gemini-app-bridge/bin/gemini-app-mcp
+```
+
+| Client | Command / Config |
 |---|---|
-| **Antigravity (`agy`)** | Edit `~/.gemini/config/mcp_config.json` (see JSON below) |
-| **Pi** | `pi mcp add gemini-bridge -- "$CMD"` |
-| **Codex** | `codex mcp add gemini-bridge -- "$CMD"` |
-| **Claude Code** | `claude mcp add gemini-bridge "$CMD"` |
-
-Generic stdio MCP JSON snippet (`agy` or any other client):
+| **Codex** | `codex mcp add gemini-app-bridge -- "$CMD"` |
+| **Claude Code** | `claude mcp add gemini-app-bridge "$CMD"` |
+| **Pi** | `pi mcp add gemini-app-bridge -- "$CMD"` |
+| **Antigravity (`agy`) / Generic MCP JSON** | Add the snippet below to `~/.gemini/config/mcp_config.json` |
 
 ```json
 {
   "mcpServers": {
-    "agy-gemini-bridge": {
-      "command": "/path/to/agy-gemini-bridge/bin/agy-gemini-mcp",
+    "gemini-app-bridge": {
+      "command": "/abs/path/to/gemini-app-bridge/bin/gemini-app-mcp",
       "args": []
     }
   }
 }
 ```
 
-Optional companion Skill (teaches the Agent the standard loop: dispatch → review `git diff` → revise):
+> Direction note: this bridge is **Agent → Gemini App**. Register it in your local Agent / IDE client — do **not** add it to Gemini.app's built-in "Local MCP Connector" settings.
+
+Optional Skill symlink (can also be confirmed during `--init`):
 
 ```bash
-mkdir -p ~/.agents/skills && ln -s /path/to/agy-gemini-bridge/skills/gemini-bridge ~/.agents/skills/gemini-bridge
+mkdir -p ~/.agents/skills && ln -s /abs/path/to/gemini-app-bridge/skills/gemini-bridge ~/.agents/skills/gemini-bridge
 ```
 
-### 3. Direction matters: do not add this to the Gemini desktop connector dialog
+## Capabilities & Compatibility
 
-| Tool | Direction | Where it goes |
-|---|---|---|
-| `agy-gemini-bridge` (this repo) | **Agent → Gemini** (dispatch / image / Notebook) | MCP config of `agy` / `pi` / `codex` / `claude` |
-| A local MCP Hub (e.g. [gemini-local-master-hub](https://github.com/441777523/gemini-local-master-hub)) | **Gemini → this machine**: gives Gemini Desktop hands — local tools to read/write files, run terminal commands and `dispatch_agent` CLI agents, so Gemini itself can do dev tasks locally | Gemini Desktop "local MCP" connector dialog |
+- **Full Backwards Compatibility**: `./bin/agy-gemini-mcp` and `./bin/gemini-app-mcp` (symlink) are equivalent; all existing CLI flags (`--status`, `--dispatch`, `--wait`, `--revise`) and MCP tools (`gemini_status`, `gemini_dispatch`, `gemini_wait`, `gemini_revise`) remain compatible.
+- **No Focus Stealing & Resilient UI Matching**: Native Swift `AXUIElement` automation (`src/gemini-ax.swift`) with AX-first + background shortcut fallback; handles `-` / `–` / `—` window title separators across Gemini.app versions and locales.
+- **Safe Parallel Dispatch & Bound Follow-Ups**: Allows starting a new independent conversation while an identifiable background task is running (`GEMINI_BRIDGE_SERIAL_ONLY=1` restores strict serial mode); `gemini_revise` stays bound to the original `taskId` / `conversationId` and supports adopting manual conversations.
+- **Four Modes**: `task` (multi-folder pre-auth sync + receipt + lease renewal), `chat`, `image` (dialog-free PNG export), and `notebook`.
 
-- Want Gemini itself to do dev work (edit files, run commands, dispatch sub-agents)? Install that hub: configure it in the Gemini desktop connector dialog and Gemini can `dispatch_agent` + `wait_task`.
-- No recursion: tell sub-Agents to work locally and never call `gemini-bridge` back (if it happens anyway, `state/.bridge.lock` rejects it with `bridge_busy`).
+## Troubleshooting
 
-### 4. Direct CLI use
+1. **`--status` shows `ok: true`, yet dispatch fails with `ax_not_trusted`**: `ok: true` only means the helper returned JSON. Run `./bin/gemini-app-mcp --doctor`, grant Accessibility to the detected host app (plus check `System & App Protection Override` on macOS 27.3+), restart the host app, and re-run `--doctor`.
+2. **`no_window`**: Run `open -a Gemini` or press `⌘N` inside Gemini.app to open a main window, then re-run `--doctor`.
+3. **`login_or_composer_not_observable`**: Bring Gemini.app forward, confirm you are signed into your Google account and past any onboarding modal, then re-run `--doctor`.
+4. **`folder_not_authorized`**: In Gemini.app Task mode, manually click **Folder → Add new folder…** to authorize that specific project directory once (never authorize your entire home directory or Full Disk Access).
+5. **UI version/locale warning (`ui_compat_warning` / `ui_anchors_missing`)**: Run a minimal `chat` smoke test; if selectors drifted after a Gemini.app update, inspect `<stateDir>/bridge.log` and update `src/gemini-ax.swift`.
+
+## Development & Tests
 
 ```bash
-./bin/agy-gemini-mcp --status
-./bin/agy-gemini-mcp --dispatch --workspace /abs/path/to/repo --task "implement X" --wait 120
-./bin/agy-gemini-mcp --dispatch --mode chat --task "explain X in one sentence" --wait 60
-./bin/agy-gemini-mcp --dispatch --mode image --task "a minimal blue circle icon" --wait 120
-./bin/agy-gemini-mcp --dispatch --mode notebook --notebook "Your notebook name" --task "summarize the key themes" --wait 90
-./bin/agy-gemini-mcp --wait --task-id <taskId> --wait 120
-./bin/agy-gemini-mcp --revise --task-id <taskId> --feedback "review feedback..." --wait 120
-# Take over a manually opened Gemini conversation (conversationId from --status topConversations)
-./bin/agy-gemini-mcp --revise --conversation-id c_0123456789abcdef --workspace /abs/path/to/repo --feedback "keep going..." --wait 120
+./bin/build.sh
+node --test test/server.test.mjs test/onboarding.test.mjs
 ```
 
-## Environment variables and logs
+## Upstream Attribution & License
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `GEMINI_BRIDGE_MAX_WAIT_SEC` | `150` | Cap per `waitSec` polling slice (`5..600`); set to `30` for shorter MCP host timeouts (e.g. Pi ~50s) |
-| `GEMINI_BRIDGE_CONNECTOR` | empty (prompt uses generic wording) | Optional: name of the local MCP connector mounted on the Gemini side (included in the receipt prompt) |
-| `GEMINI_BRIDGE_PLAN` | empty (treated as Pro or below) | Set to `ultra` to allow the 3rd model tier (disabled by default; falls back to tier 2) |
-| `GEMINI_BRIDGE_ALLOW_COMPLEX_MODEL` | `0` | `1`/`true` also allows the 3rd model tier |
-| `GEMINI_BRIDGE_IMAGES_DIR` | `~/Downloads/agy-gemini-images` | Output directory for `image` mode PNGs |
-| `GEMINI_BRIDGE_RECEIPTS_DIR` | `<repo>/receipts` | Receipt `.done.md` directory for `task` mode |
-| `GEMINI_BRIDGE_STATE_DIR` | `<repo>/state` | Task state JSON, prompts, mutex `.bridge.lock` and `bridge.log` |
-| `GEMINI_BRIDGE_AX_BIN` | `<repo>/.build/gemini-ax` | Path to the Swift AX helper |
-
-Troubleshooting starts with `<stateDir>/bridge.log` (every line is prefixed `[gemini-bridge][t=<taskId>][r=<round>]`; timestamps are UTC+8).
-
-## Boundaries and caveats
-
-- **Concurrency and isolation**: Gemini has one window and can serve several Agents at once. `dispatch` / `revise` hold the lock only while operating the window (if the active window is generating, later requests get `gemini_busy` so generation isn't interrupted); `wait` releases the lock, so you can fire early and wait later, and it re-acquires a short lock to verify/switch back to its own `conversationId` or `notebook` before reading a reply or saving an image, preventing wrong results or false `no_receipt`.
-- **TCC permission is per host**: the system checks Accessibility for whichever host app spawns `gemini-ax` (terminal/IDE).
-- **Timeout tuning and leases**: each `waitSec` slice is capped by `GEMINI_BRIDGE_MAX_WAIT_SEC` (default `150s`; set `30` for shorter hosts like Pi); pass `budgetSec` explicitly based on task size (neutral defaults: `chat`/`image` 180s, `notebook` 240s, `task` 600s), and active tasks renew automatically (up to `6` renewals), switching to `suggestedAction: "inspect_window_or_abort"` when exhausted.
-- **Polling, not push**: MCP is request/response; Gemini never wakes the main Agent on its own.
-- **Manual authorization boundary**: a new project directory must be authorized once by hand in Gemini task mode ("folder → add new folder…"); the script never auto-clicks runtime confirmation or permission dialogs.
-- **Project folder matching**: `task` mode supports multi-folder mounting (`workspace` + `workspaces` or repeated `--folder`), verifies all paths are authorized in `AXMenu` before mutating mounts, removes only extra checked items, adds missing ones one by one, and verifies both single and collapsed `<folder> +N` chips (falling back to clear-and-reselect if uncheck toggle isn't supported).
-- **Sidebar visibility**: `gemini_status` returns the first 30 conversations and first 40 notebooks; `gemini_revise` searches the first 80 conversations (not supported in `notebook` mode), and `notebook` searches the first 40 notebooks. Deleted or deeply buried entries return `*_not_found`.
-- **Waiting boundaries**: `task` mode polls a dedicated receipt file, so it works even if the window is switched away; UI modes (`chat`/`image`/`notebook`) safely wait out another task generating in the target conversation before switching back to verify.
-
-## Error codes
-
-| Error code | Meaning | Fix |
-|---|---|---|
-| `ax_not_trusted` | Accessibility permission not granted | Grant it to the host app under System Settings → Privacy & Security → Accessibility |
-| `ax_bin_missing` | `.build/gemini-ax` not found | Run `./bin/build.sh` or check `GEMINI_BRIDGE_AX_BIN` |
-| `gemini_not_running` / `no_window` | Gemini not running or has no window | Launch Gemini.app and open its main window |
-| `gemini_busy` / `bridge_busy` | Gemini is generating or the lock is held by a live process | Wait and retry |
-| `folder_not_authorized` | Project folder not in Gemini's pre-authorized list | Authorize once via task mode "folder → add new folder…" |
-| `remove_chip_failed` / `folder_chip_missing` | Failed to remove the old chip or confirm the target chip | Inspect the Gemini input area and retry |
-| `new_chat_failed` / `task_mode_failed` / `chat_mode_failed` | New chat or mode switch failed (AX and hotkeys both failed verification) | Check the Gemini foreground window or update version adapters |
-| `conversation_not_found` / `conversation_select_failed` | Sidebar conversation missing or verification failed after switching | Check whether it was deleted, buried, titleless, or on a non-chat page |
-| `invalid_args` / `invalid_workspace` / `invalid_task_id` / `invalid_conversation_id` | Missing arguments or invalid format/path | Follow the schema: absolute paths, `[a-zA-Z0-9_-]` IDs |
-| `task_exists` / `task_not_found` / `missing_conversation_id` | taskId conflict, missing task, or missing conversation ID | Pick a new taskId, check task history, or use takeover arguments |
-| `unsupported_mode` | `notebook` mode passed to `gemini_revise` | Use `gemini_dispatch(mode='notebook', notebook=...)` instead |
-| `notebook_not_found` / `notebook_open_failed` | Notebook not found in sidebar or open verification failed | Check `gemini_status.gemini.notebooks` for the ID/title |
-| `input_not_found` / `input_write_failed` / `send_failed` | Chat input not found, write verification failed, or no send button | Check the current page and Gemini version adapters |
-| `max_rounds_reached` | Maximum revision rounds reached (default 5) | Intervene manually or start a new task |
-| `no_receipt` / `image_save_failed` / `receipt_read_error` | No receipt fallback, PNG copy/save failed, or invalid receipt file | Inspect the `lastReply` / `errors` diagnostic fields |
-| `cancelled` / `ax_timeout` / `ax_output_overflow` | Request cancelled, helper timeout, or output over 16MB | Check whether Gemini is stuck or blocked by a dialog |
-
-## Repository layout
-
-- `src/gemini-ax.swift`: native Swift `AXUIElement` helper (single JSON output, diagnostics on stderr)
-- `src/server.mjs`: zero-dependency Node.js stdio MCP server and CLI entry
-- `bin/build.sh`: compiles `.build/gemini-ax`
-- `bin/agy-gemini-mcp`: absolute-path launcher (fills a minimal PATH and rebuilds incrementally)
-- `test/server.test.mjs`: `node:test` unit tests and MCP JSON-RPC protocol tests
-- `docs/spike-结论.md`: earlier feasibility spike and background-hotkey measurements (Chinese)
-- `skills/gemini-bridge/SKILL.md`: companion Skill (worktree → dispatch → `git diff` review → revise loop)
-- `spike/`: earlier feasibility scripts (kept for reference)
-
-## Measurements (Gemini.app 1.159.4.1815, macOS)
-
-- Unit & protocol tests: `node --test test/server.test.mjs` → **19/19 pass**
-- MCP registration check: stdio connection exposes 4 tools (`gemini_status` / `gemini_dispatch` / `gemini_wait` / `gemini_revise`)
-- Background hotkeys: `CGEvent.postToPid` verified `Esc`, `⌘⇧O`, `⌘.` (task ↔ chat both ways), zero focus steal
-- `task` mode: `AXMenu` picks the pre-authorized target folder, captures `conversationId`; r1 (24s) and after switching away, r2 (19s) returned via `AXRow.AXSelected` check — both receipts received, `stolen=false`
-- `revise` takeover: recognized a non-chat page (connector settings), forced back to the target conversation, receipt in 20s, `stolen=false`
-- `chat` mode: reply text in 6s, `stolen=false`
-- `image` mode: popup-free `复制图片` save of a 2048×2048 PNG, `stolen=false`
-- `notebook` mode: opened a multi-source notebook, summary in 18s, `stolen=false`
-
-## Roadmap
-
-- **Windows support**: keep `src/server.mjs` and the 4 MCP tools unchanged; add a Windows UIA helper backend (dispatched by `process.platform`), matching the macOS `status` / `dispatch` / `wait` / `revise` contract and adapting to `task` or falling back to `chat` depending on the Windows Gemini desktop capabilities.
-
-## License
-
-[MIT](LICENSE)
+- Derived from `cliffcat/agy-gemini-bridge` under the **MIT License**.
+- See [LICENSE](LICENSE) for full copyright and license terms.

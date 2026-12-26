@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * agy-gemini-bridge MCP stdio server (v0.1.38)
+ * gemini-app-bridge MCP stdio server (v0.2.0)
  * 零外部依赖，通过 Swift AX helper (gemini-ax) 在 macOS 上与 Gemini 桌面端协作：
  *   - gemini_status
  *   - gemini_dispatch (mode: task | chat | image | notebook)
@@ -20,6 +20,7 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { runDoctor, runInit, formatDoctorReport, DOCTOR_EXIT_CODES } from "./onboarding.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -377,7 +378,7 @@ export function stripPinnedSuffix(desc) {
 
 export function stripWindowTitlePrefix(title) {
   const s = String(title || "");
-  return s.startsWith("Gemini - ") ? s.slice("Gemini - ".length).trim() : s.trim();
+  return s.replace(/^Gemini [-–—] /, "").trim();
 }
 
 export function assessWindowMatch(statusJson, task) {
@@ -390,6 +391,8 @@ export function assessWindowMatch(statusJson, task) {
     return winTitle === nbDesc ? "match" : "mismatch";
   }
   const convId = normalizeConversationId(task.conversationId);
+  const activeId = normalizeConversationId(statusJson.currentConversationId);
+  if (convId && activeId) return convId === activeId ? "match" : "mismatch";
   let convTitle = stripPinnedSuffix(task.conversationTitle);
   if (convId && Array.isArray(statusJson.topConversations)) {
     const fresh = statusJson.topConversations.find((c) => c && normalizeConversationId(c.id) === convId);
@@ -988,6 +991,7 @@ export async function handleStatus(_args, rpcId = null) {
   const paths = ensureDirs();
   const payload = {
     ok: Boolean(axRes.json?.ok),
+    ready: Boolean(axRes.json?.ok && axRes.json?.axTrusted === true && axRes.json?.geminiRunning === true && axRes.json?.hasWindow === true),
     now: formatIsoPlus8(),
     maxWaitSec: getMaxWaitSec(),
     gemini: axRes.json,
@@ -1022,11 +1026,18 @@ async function tryBackfillConversationId(taskId, rpcId = null, { locked = false 
     }
   }
   try {
-    const replyRes = await runAxHelper(["last-reply"], { timeoutMs: 15000, rpcId });
+    const replyRes = await runAxHelper(["status"], { timeoutMs: 15000, rpcId });
     const top = replyRes.json?.topConversations;
     if (!Array.isArray(top)) return null;
     const beforeSet = new Set(beforeList);
-    const fresh = top.find((c) => c && !c.pinned && c.id && !beforeSet.has(c.id));
+    const others = listRecentTasks(Number.MAX_SAFE_INTEGER).filter(t => t.taskId !== taskId);
+    if (others.some(t => t.mode !== "notebook" && !t.conversationId && ["dispatched", "pending"].includes(t.status))) {
+      return null; // Multiple unresolved dispatches: never infer which new UI conversation belongs to which request.
+    }
+    const claimed = new Set(others.map(t => normalizeConversationId(t.conversationId)));
+    const candidates = top.filter(c => c && c.id && !beforeSet.has(c.id) && !claimed.has(normalizeConversationId(c.id)));
+    const activeId = normalizeConversationId(replyRes.json.currentConversationId);
+    const fresh = candidates.length === 1 && activeId && normalizeConversationId(candidates[0].id) === activeId ? candidates[0] : null;
     if (fresh) {
       updateTaskRound(taskId, task.round, (t) => {
         if (!t.conversationId) {
@@ -1082,6 +1093,15 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
   let sawBusy = false;
   let idleSeenAtMs = null;
   const beforeLastReply = String(initialTask?.history?.find((h) => h.round === targetRound)?.beforeLastReply || "");
+  if (isUiResultMode && initialTask?.round > targetRound) {
+    const old = initialTask.history?.find(h => h.round === targetRound);
+    if (old?.status === "done" && typeof old.reply === "string") {
+      const { text, truncated } = truncateText(old.reply, maxChars);
+      return toolResult({ ok: true, status: "done", mode, taskId, round: targetRound, conversationId: initialTask.conversationId,
+        reply: text, truncated, ...(mode === "image" ? { images: old.images || [] } : {}) });
+    }
+    return toolResult({ ok: false, code: "round_superseded", taskId, round: targetRound, message: "旧轮次无独立回执，拒绝将当前对话的最新回复误归旧轮次。" }, true);
+  }
 
   // chat / image / notebook 模式：等待 Gemini 生成结束后，持短锁校验/切回各自对话或笔记本再抓取正文与图片
   if (isUiResultMode) {
@@ -1116,13 +1136,16 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
         const nowMs = Date.now();
         let shouldCheckReply = false;
 
-        if (match === "mismatch") {
+        if (targetFlags.length === 0) {
+          const backfilled = await tryBackfillConversationId(taskId, rpcId);
+          lastError = { code: "missing_target_id", message: backfilled ? "已补抓目标 ID，下一轮核对。" : "缺少可靠的目标 ID，拒绝读取其他窗口。" };
+        } else if (match === "mismatch") {
           if (!windowSwitchedAway) {
             windowSwitchedAway = true;
             logBridge(`检测到窗口已切离 cur="${cleanLogText(st.json.windowTitle || "", 60)}" expected="${cleanLogText(curTask?.conversationTitle || curTask?.notebook?.desc || "", 60)}" busy=${winBusy}`, taskId, targetRound);
           }
-          if (winBusy) {
-            // 其他任务正在生成中：不抢切、也不污染本任务的忙闲状态
+          if (winBusy && st.json.backgroundSwitchSafe !== true) {
+            // 只允许离开确认可后台运行的 Gemini 任务。
             mismatchIdleSinceMs = null;
           } else if (targetFlags.length === 0) {
             // 未捕获目标 conversationId / notebook，严禁盲读他人窗口
@@ -1158,7 +1181,10 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
             try {
               const latestBefore = loadTask(taskId) || curTask;
               const flagsNow = taskTargetFlags(latestBefore);
-              if (match === "mismatch" && flagsNow.length === 0) {
+              if (latestBefore?.round > targetRound) {
+                return toolResult({ ok: false, code: "round_superseded", taskId, round: targetRound, message: "已有新一轮，拒绝把新回复归到旧轮次。" }, true);
+              }
+              if (flagsNow.length === 0) {
                 lastError = { code: "missing_target_id", message: "窗口已切离且缺少目标 ID，拒绝读取。" };
               } else {
                 const replyArgs = ["last-reply", ...flagsNow];
@@ -1255,6 +1281,7 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
                               entry.status = "done";
                               entry.completedAt = t.updatedAt;
                               entry.replyChars = replyText.length;
+                              entry.reply = replyText;
                               if (savedImages.length > 0) entry.images = savedImages;
                             }
                           });
@@ -1363,7 +1390,7 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
       let convId = loadTask(taskId)?.conversationId || null;
       if (!convId) convId = await tryBackfillConversationId(taskId, rpcId);
       const updated = updateTaskRound(taskId, targetRound, (t, entry) => {
-        t.status = "done";
+        if (t.round === targetRound) t.status = "done";
         if (entry) {
           entry.status = "done";
           entry.completedAt = t.updatedAt;
@@ -1403,8 +1430,8 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
             taskWindowSwitchedAway = true;
             logBridge(`task 轮询检测到窗口已切离 cur="${cleanLogText(st.json.windowTitle || "", 60)}" expected="${cleanLogText(curTask?.conversationTitle || "", 60)}" busy=${winBusy}（继续轮询回执文件）`, taskId, targetRound);
           }
-          if (winBusy) {
-            // 其他任务正在生成，绝不误判为本任务空闲
+          if (winBusy && st.json.backgroundSwitchSafe !== true) {
+            // 其他不可安全切换的对话正在生成。
             idleSeenAtMs = null;
           } else if (targetFlags.length > 0 && nowMs - startMs >= TASK_NO_RECEIPT_GRACE_MS) {
             shouldProbeTarget = true;
@@ -1415,7 +1442,7 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
           if (winBusy) {
             sawBusy = true;
             idleSeenAtMs = null;
-          } else if (sawBusy || nowMs - startMs >= TASK_NO_RECEIPT_GRACE_MS) {
+          } else if (targetFlags.length > 0 && (sawBusy || nowMs - startMs >= TASK_NO_RECEIPT_GRACE_MS)) {
             shouldProbeTarget = true;
           }
         }
@@ -1520,7 +1547,30 @@ export async function waitForReceipt({ taskId, round, waitSec = 30, receiptMaxCh
   });
 }
 
+async function retryBusyOperation(operation, args, rpcId) {
+  const queueSec = safeWaitSec(args?.queueSec, 8, 30);
+  const deadline = Date.now() + queueSec * 1000;
+  let currentArgs = { ...args };
+  while (true) {
+    const result = await operation(currentArgs, rpcId);
+    let body;
+    try { body = JSON.parse(result.content[0].text); } catch { return result; }
+    if (!result.isError || !["gemini_busy", "bridge_busy"].includes(body.code)) return result;
+    if (body.taskId && !currentArgs.taskId) currentArgs.taskId = body.taskId;
+    if (isRpcCancelled(rpcId)) return toolResult({ ok: false, code: "cancelled", taskId: body.taskId }, true);
+    if (Date.now() + 1500 > deadline) {
+      return toolResult({ ...body, retryable: true, retryAfterSec: 3, suggestedAction: "retry_same_request",
+        message: (body.message || "暂时忙碌") + "。未发送消息、未增加轮次，可以稍后原参数重试。" }, true);
+    }
+    await sleep(1500);
+  }
+}
+
 export async function handleDispatch(args, rpcId = null) {
+  return retryBusyOperation(handleDispatchOnce, args, rpcId);
+}
+
+async function handleDispatchOnce(args, rpcId = null) {
   const paths = ensureDirs();
   const mode = args?.mode ? String(args.mode).trim().toLowerCase() : "task";
   if (!ALLOWED_MODES.has(mode)) {
@@ -1576,7 +1626,7 @@ export async function handleDispatch(args, rpcId = null) {
   }
 
   const round = 1;
-  const maxRounds = safeBoundedInt(args?.maxRounds, DEFAULT_MAX_ROUNDS, 1, 10);
+  const maxRounds = safeBoundedInt(args?.maxRounds, DEFAULT_MAX_ROUNDS, 1, 50);
   const maxWaitSec = getMaxWaitSec();
   const waitSec = safeWaitSec(args?.waitSec, 0, maxWaitSec);
   const budgetSec = estimateTaskBudgetSec({
@@ -1598,6 +1648,7 @@ export async function handleDispatch(args, rpcId = null) {
   let dispatchJson = null;
   let initialLease = null;
   try {
+    if (loadTask(taskId)) return toolResult({ ok: false, code: "task_exists", taskId, message: "任务已存在，请通过 taskId 续接。" }, true);
     const promptText = mode === "task"
       ? buildDispatchPrompt({
           taskId,
@@ -1734,6 +1785,7 @@ export async function handleDispatch(args, rpcId = null) {
       ? (Array.isArray(dispatchJson.mountedFolders) ? dispatchJson.mountedFolders : workspaceList)
       : [],
     taskModeMethod: dispatchJson.taskModeMethod,
+    leftBackgroundTask: Boolean(dispatchJson.leftBackgroundTask),
     stolen: Boolean(dispatchJson.stolen),
     message: mode === "task"
       ? "已派发给 Gemini 桌面端（任务模式），请调用 gemini_wait 轮询回执。"
@@ -1759,6 +1811,10 @@ export async function handleWait(args, rpcId = null) {
 }
 
 export async function handleRevise(args, rpcId = null) {
+  return retryBusyOperation(handleReviseOnce, args, rpcId);
+}
+
+async function handleReviseOnce(args, rpcId = null) {
   const paths = ensureDirs();
   const rawTaskId = String(args?.taskId || "").trim();
   const rawConvId = String(args?.conversationId || "").trim();
@@ -1771,7 +1827,7 @@ export async function handleRevise(args, rpcId = null) {
     return toolResult({
       ok: false,
       code: "invalid_args",
-      message: "请提供 taskId（续接已有任务），或同时提供 conversationId 与 workspace（接管手动打开的 Gemini 对话）。",
+      message: "请提供 taskId，或 conversationId + mode（接管手动对话，task 模式还需 workspace）。",
     }, true);
   }
   if (rawTaskId && !isValidStrictTaskId(rawTaskId)) {
@@ -1809,6 +1865,9 @@ export async function handleRevise(args, rpcId = null) {
         message: "notebook 模式暂不支持 gemini_revise；如需再次提问，请使用 gemini_dispatch(mode='notebook', notebook=...)。",
       }, true);
     }
+    if (args?.mode && args.mode !== mode) return toolResult({ ok: false, code: "mode_mismatch", taskId: task.taskId, message: "已有任务的模式不可更改。" }, true);
+    const requestedMax = args?.maxRounds == null ? task.maxRounds ?? DEFAULT_MAX_ROUNDS : safeBoundedInt(args.maxRounds, task.maxRounds ?? DEFAULT_MAX_ROUNDS, 1, 50);
+    task.maxRounds = Math.max(task.maxRounds ?? DEFAULT_MAX_ROUNDS, requestedMax);
     if (task.round >= (task.maxRounds ?? DEFAULT_MAX_ROUNDS)) {
       logBridge(`已达最大修订轮次 maxRounds=${task.maxRounds ?? DEFAULT_MAX_ROUNDS}`, task.taskId, task.round);
       return toolResult({
@@ -1821,7 +1880,13 @@ export async function handleRevise(args, rpcId = null) {
       }, true);
     }
     taskId = task.taskId;
-    convId = rawConvId ? normalizeConversationId(rawConvId) : task.conversationId;
+    const boundId = normalizeConversationId(task.conversationId);
+    const suppliedId = normalizeConversationId(rawConvId);
+    if (boundId && suppliedId && boundId !== suppliedId) {
+      return toolResult({ ok: false, code: "conversation_conflict", taskId, conversationId: boundId,
+        message: "taskId 已绑定其他对话，禁止改绑。请使用对应 taskId 或明确接管独立对话。" }, true);
+    }
+    convId = boundId || suppliedId;
     if (!convId) {
       convId = await tryBackfillConversationId(taskId, rpcId);
     }
@@ -1838,21 +1903,18 @@ export async function handleRevise(args, rpcId = null) {
       return toolResult({ ok: false, code: "task_not_found", message: `未找到任务记录: ${rawTaskId}` }, true);
     }
     convId = normalizeConversationId(rawConvId);
-    const wsCheck = resolveWorkspaces({ workspace: args?.workspace, workspaces: args?.workspaces });
+    mode = String(args?.mode || "task").trim();
+    if (!["task", "chat", "image"].includes(mode)) return toolResult({ ok: false, code: "invalid_args", message: "接管模式仅支持 task、chat、image。" }, true);
+    const wsCheck = mode === "task" ? resolveWorkspaces({ workspace: args?.workspace, workspaces: args?.workspaces }) : { ok: true, primary: null, list: [] };
     if (!wsCheck.ok) {
-      return toolResult({
-        ok: false,
-        code: "invalid_workspace",
-        message: `接管已有对话时必须提供有效的 workspace 目录：${wsCheck.message}`,
-      }, true);
+      return toolResult({ ok: false, code: "invalid_workspace", message: "接管任务模式时必须提供有效 workspace：" + wsCheck.message }, true);
     }
     taskId = rawTaskId || sanitizeTaskId();
-    const maxRounds = safeBoundedInt(args?.maxRounds, DEFAULT_MAX_ROUNDS, 1, 10);
+    const maxRounds = safeBoundedInt(args?.maxRounds, DEFAULT_MAX_ROUNDS, 1, 50);
     const now = formatIsoPlus8();
-    mode = "task";
     task = {
       taskId,
-      mode: "task",
+      mode,
       workspace: wsCheck.primary,
       workspaces: wsCheck.list,
       conversationId: convId,
@@ -1898,6 +1960,16 @@ export async function handleRevise(args, rpcId = null) {
   let reviseJson = null;
   let roundLease = null;
   try {
+    const latest = loadTask(taskId);
+    if ((!adopted && (!latest || latest.round !== task.round || (latest.conversationId && normalizeConversationId(latest.conversationId) !== convId))) || (adopted && latest)) {
+      return toolResult({ ok: false, code: "round_conflict", taskId, message: "任务状态已变化，请重新读取后续接。" }, true);
+    }
+    const owner = listRecentTasks(Number.MAX_SAFE_INTEGER).find(t => t.taskId !== taskId && normalizeConversationId(t.conversationId) === convId);
+    if (owner) return toolResult({ ok: false, code: "conversation_already_bound", taskId: owner.taskId, conversationId: convId, message: "该对话已有任务记录，请用返回的 taskId 续接。" }, true);
+    if (!adopted && ["dispatched", "pending"].includes(latest.status)) {
+      return toolResult({ ok: false, code: "previous_round_pending", taskId, round: latest.round,
+        message: "上一轮尚未收取结果，请先 gemini_wait，再续接同一对话。" }, true);
+    }
     const promptText = mode === "task"
       ? buildRevisePrompt({
           taskId,
@@ -1911,7 +1983,7 @@ export async function handleRevise(args, rpcId = null) {
       : buildChatPrompt({ task: feedback });
     fs.writeFileSync(promptFile, promptText, "utf8");
 
-    const axArgs = ["revise", "--task-id", taskId, "--conversation-id", convId, "--prompt-file", promptFile, "--model", modelPlan.tier];
+    const axArgs = ["revise", "--task-id", taskId, "--conversation-id", convId, "--prompt-file", promptFile, "--model", modelPlan.tier, "--mode", mode];
     if (modelPlan.allowComplex) axArgs.push("--allow-complex");
 
     logBridge(`开始${adopted ? "接管并发送" : "第 " + nextRound + "/" + maxRounds + " 轮修订"} mode=${mode} model=${modelPlan.tier}(req=${modelPlan.requested},downgraded=${modelPlan.downgraded}) conv=${convId} budgetSec=${budgetSec}`, taskId, nextRound);
@@ -1945,6 +2017,7 @@ export async function handleRevise(args, rpcId = null) {
     };
     recordToSave.lease = roundLease;
     recordToSave.round = nextRound;
+    recordToSave.maxRounds = maxRounds;
     recordToSave.status = "dispatched";
     recordToSave.updatedAt = now;
     recordToSave.history = Array.isArray(recordToSave.history) ? recordToSave.history : [];
@@ -2046,6 +2119,7 @@ export const TOOLS = [
         },
         notebook: { type: "string", description: "mode='notebook' 时必填：笔记本 ID（如 notebooks/<uuid>）或标题，可从 gemini_status.gemini.notebooks 获取。" },
         taskId: { type: "string", description: "可选自定义任务 ID（仅字母/数字/_/-，最长 48 字符，不可与已有任务重复）。" },
+        queueSec: { type: "integer", minimum: 0, maximum: 30, description: "遇到暂时忙态的安全重试等待秒数，默认 8。超时后返回 retryable，不重复发送。" },
         budgetSec: {
           type: "integer",
           minimum: MIN_LEASE_BUDGET_SEC,
@@ -2061,7 +2135,7 @@ export const TOOLS = [
         maxRounds: {
           type: "integer",
           minimum: 1,
-          maximum: 10,
+          maximum: 50,
           description: "最大修订轮次上限（默认 5）。",
         },
         receiptMaxChars: {
@@ -2104,13 +2178,15 @@ export const TOOLS = [
   {
     name: "gemini_revise",
     description:
-      "将审查意见或追问发回同一 Gemini 对话（通过侧边栏 sidebar.conversation.c_* ID 切回）；支持传 taskId 续接，或传 conversationId + workspace 直接接管手动打开的已有对话（默认以 task 模式建档）；不支持 notebook 模式；达到 maxRounds（默认 5）则拒绝。",
+      "按原 conversationId 将追问或修改意见发回同一对话。已有任务用 taskId；手动对话用 conversationId + mode（task 模式还需 workspace）。不新建对话、不改绑 ID；先收取上一轮，支持显式提高 maxRounds。Notebook 仍使用 dispatch。",
     inputSchema: {
       type: "object",
       properties: {
         taskId: { type: "string", description: "原任务 ID（续接已有任务时必填；接管已有对话时可选作自定义任务 ID）。" },
         conversationId: { type: "string", description: "可选：接管手动打开的 Gemini 对话时传侧边栏 ID（如 c_0123456789abcdef 或 sidebar.conversation.c_xxx，可从 gemini_status 的 topConversations 获取）。" },
-        workspace: { type: "string", description: "接管已有对话时必填：主项目/worktree 目录绝对路径。" },
+        mode: { type: "string", enum: ["task", "chat", "image"], description: "接管手动对话时指定模式，默认 task；已有 taskId 不可变更模式。" },
+        queueSec: { type: "integer", minimum: 0, maximum: 30, description: "遇到暂时忙态的安全重试等待秒数，默认 8。" },
+        workspace: { type: "string", description: "接管 task 模式对话时必填；chat/image 无需目录。" },
         workspaces: {
           type: "array",
           items: { type: "string" },
@@ -2131,8 +2207,8 @@ export const TOOLS = [
         maxRounds: {
           type: "integer",
           minimum: 1,
-          maximum: 10,
-          description: "仅接管新建任务记录时生效：最大修订轮次上限（默认 5）。",
+          maximum: 50,
+          description: "最大修订轮次（默认 5）；可显式提高已有任务上限至 50 并保持原会话。",
         },
         waitSec: {
           type: "integer",
@@ -2198,7 +2274,7 @@ export async function handleRpc(msg, writer = sendRpc) {
         result: {
           protocolVersion: negotiated,
           capabilities: { tools: {} },
-          serverInfo: { name: "agy-gemini-bridge", version: "0.1.38" },
+          serverInfo: { name: "gemini-app-bridge", version: "0.2.0" },
         },
       });
     }
@@ -2270,7 +2346,7 @@ function parseCliFlags(argv) {
       const eq = body.indexOf("=");
       if (eq !== -1) {
         pushFlag(body.slice(0, eq), body.slice(eq + 1));
-      } else if (i + 1 < argv.length) {
+      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
         pushFlag(body, argv[++i]);
       } else {
         pushFlag(body, "true");
@@ -2285,13 +2361,58 @@ async function runCli(argv) {
   const { flags, multiFlags } = parseCliFlags(argv);
   const wsList = multiFlags.workspace || [];
   let res;
-  if (cmd === "--status") {
+  if (cmd === "--help" || cmd === "-h") {
+    const usage = [
+      "gemini-app-bridge (agy-gemini-bridge) CLI & MCP stdio server",
+      "",
+      "Onboarding & Diagnostics:",
+      "  --doctor [--json] [--strict] [--skip-mcp] [--workspace <dir>]...   Run read-only readiness checks (exit: 0=ok, 1=env, 2=usage, 3=permission, 4=ui/workspace, 5=strict-warn)",
+      "  --init [--yes] [--client antigravity|codex|claude|pi|generic] [--apply-skill] [--json] [--workspace <dir>]...   Interactive guided setup (confirmation-gated)",
+      "",
+      "Bridge Commands:",
+      "  --status",
+      "  --dispatch [--mode task|chat|image|notebook] [--model auto|fast|deep|complex|keep] --task <text> [--workspace <dir>]... [--notebook <id|name>] [--task-id <id>] [--budget <sec>] [--wait <sec>] [--max-rounds <n>]",
+      "  --wait --task-id <id> [--round <n>] [--wait <sec>]",
+      "  --revise [--task-id <id>] [--conversation-id <c_xxx> [--mode task|chat|image] [--workspace <dir>]...] --feedback <text> [--budget <sec>] [--wait <sec>] [--max-rounds <n>]",
+      "",
+      "MCP stdio server mode: run with no arguments.",
+    ].join("\n");
+    process.stdout.write(usage + "\n", () => process.exit(0));
+    return;
+  } else if (cmd === "--doctor" || cmd === "doctor") {
+    const report = await runDoctor({
+      rootDir: ROOT_DIR,
+      workspaces: wsList,
+      skipMcp: flags["skip-mcp"] === "true",
+      strict: flags.strict === "true",
+    });
+    const out = flags.json === "true" ? JSON.stringify(report, null, 2) : formatDoctorReport(report);
+    process.stdout.write(out + "\n", () => process.exit(report.exitCode));
+    return;
+  } else if (cmd === "--init" || cmd === "init") {
+    const initRes = await runInit({
+      rootDir: ROOT_DIR,
+      workspaces: wsList,
+      yes: flags.yes === "true",
+      client: flags.client || "generic",
+      applySkill: flags["apply-skill"] === "true",
+      skipMcp: flags["skip-mcp"] === "true",
+      json: flags.json === "true",
+    });
+    if (flags.json === "true") {
+      process.stdout.write(JSON.stringify(initRes, null, 2) + "\n", () => process.exit(initRes.exitCode));
+    } else {
+      process.exit(initRes.exitCode);
+    }
+    return;
+  } else if (cmd === "--status") {
     res = await handleStatus();
   } else if (cmd === "--dispatch") {
     res = await handleDispatch({
       mode: flags.mode,
       model: flags.model,
       task: flags.task,
+      queueSec: flags["queue"],
       workspace: wsList[0],
       workspaces: wsList.length > 1 ? wsList.slice(1) : undefined,
       notebook: flags.notebook,
@@ -2310,6 +2431,8 @@ async function runCli(argv) {
     res = await handleRevise({
       taskId: flags["task-id"],
       conversationId: flags["conversation-id"],
+      mode: flags.mode,
+      queueSec: flags["queue"],
       workspace: wsList[0],
       workspaces: wsList.length > 1 ? wsList.slice(1) : undefined,
       model: flags.model,
@@ -2319,7 +2442,7 @@ async function runCli(argv) {
       waitSec: flags.wait,
     });
   } else {
-    console.error("用法: node src/server.mjs [--status | --dispatch [--mode task|chat|image|notebook] --task <text> [--workspace <dir>]... [--notebook <id|name>] [--task-id <id>] [--budget <sec>] [--wait <sec>] [--max-rounds <n>] | --wait --task-id <id> [--round <n>] [--wait <sec>] | --revise [--task-id <id>] [--conversation-id <c_xxx> --workspace <dir>...] --feedback <text> [--budget <sec>] [--wait <sec>] [--max-rounds <n>]]");
+    console.error("用法: node src/server.mjs [--doctor | --init | --help | --status | --dispatch [--mode task|chat|image|notebook] --task <text> [--workspace <dir>]... [--notebook <id|name>] [--task-id <id>] [--budget <sec>] [--wait <sec>] [--max-rounds <n>] | --wait --task-id <id> [--round <n>] [--wait <sec>] | --revise [--task-id <id>] [--conversation-id <c_xxx> [--mode task|chat|image] [--workspace <dir>]...] --feedback <text> [--budget <sec>] [--wait <sec>] [--max-rounds <n>]]");
     process.exit(2);
   }
   process.stdout.write(`${res.content[0].text}\n`, () => process.exit(res.isError ? 1 : 0));
